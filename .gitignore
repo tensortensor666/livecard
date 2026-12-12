@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target/
+
+# Runtime logs and generated verification screenshots
+*.log
+/verified-*.png
+
+# Local configuration and credentials
+/config.json
+/settings.json
+/widget-position.json
+
+# Local workspace metadata and backups
+/.workbuddy*
+/.repair-backup/
