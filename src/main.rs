@@ -31,6 +31,7 @@ mod diagnostics;
 mod weather_cache;
 mod notifications;
 mod card_ui;
+mod precipitation_ui;
 #[cfg(windows)]
 mod single_instance;
 #[cfg(windows)]
@@ -240,7 +241,7 @@ fn card_data(w: Weather) -> CardData {
         summary: w.label().into(),
         status: "模拟天气 · 演示数据".into(),
         source: String::new(), attributions: Vec::new(),
-        notice: match w { Weather::Rain | Weather::Thunder => "演示：约 8 分钟后下雨", Weather::Snow => "演示：约 12 分钟后可能下雪", _ => "演示：未来 2 小时暂无降水" }.into(),
+        notice: match w { Weather::Rain | Weather::Thunder => "演示：约1小时20分钟后下雨", Weather::Snow => "演示：约1小时20分钟后可能下雪", _ => "演示：未来2小时暂无降水" }.into(),
         temp,
         hi,
         lo,
@@ -1294,7 +1295,7 @@ impl Gpu {
             _ => "ic_haze",
         };
         items.push((icon_key, SpriteInstance {
-            rect: [402.0, 47.0, 48.0, 48.0],
+            rect: [378.0, 54.0, 66.0, 66.0],
             uv: [0.0, 0.0, 1.0, 1.0],
             color: [1.0, 1.0, 1.0, 0.95],
             flags: [0.0, 0.0, 0.0, 0.0],
@@ -1498,8 +1499,8 @@ impl Gpu {
 // egui UI（对应 Android View 层）
 // ---------------------------------------------------------------------------
 
-fn ui(ctx: &egui::Context, weather: Weather, data: &CardData) {
-    card_ui::show(ctx, weather, data);
+fn ui(ctx: &egui::Context, weather: Weather, data: &CardData) -> bool {
+    card_ui::show(ctx, weather, data)
 }
 
 // ---------------------------------------------------------------------------
@@ -1508,6 +1509,7 @@ fn ui(ctx: &egui::Context, weather: Weather, data: &CardData) {
 
 enum AppEvent {
     Show,
+    OpenPrecipitation,
     Menu(MenuEvent),
     Tray(TrayIconEvent),
     VerifyVisibility(bool),
@@ -1561,6 +1563,7 @@ struct App {
     instance: Option<wgpu::Instance>,
     adapter: Option<wgpu::Adapter>,
     settings_window: Option<settings_window::SettingsWindow>,
+    precipitation_window: Option<settings_window::SettingsWindow>,
     egui_ctx: egui::Context,
     egui_state: Option<EguiWinitState>,
     scene: Option<Scene>,
@@ -1656,6 +1659,7 @@ impl App {
             instance: None,
             adapter: None,
             settings_window: None,
+            precipitation_window: None,
             egui_ctx,
             egui_state: None,
             scene: None,
@@ -1790,6 +1794,37 @@ impl App {
         self.location_request_id += 1;
         self.location_dialog.show_settings(&self.settings);
         self.location_dialog.message = self.last_weather_error.clone();
+    }
+
+    fn precipitation_details(&self) -> precipitation_ui::Details {
+        let now = chrono::Utc::now().timestamp();
+        let mut details = precipitation_ui::Details::new(&self.data, self.last_real.as_ref(), self.simulating, now);
+        if std::env::args().any(|arg| arg == "--verify-precipitation") {
+            let case = std::env::args().find_map(|arg| arg.strip_prefix("--detail-case=").map(str::to_owned)).unwrap_or_else(|| "rain".into());
+            details = precipitation_ui::Details::new(&card_data(if case == "snow" { Weather::Snow } else { Weather::Rain }), None, true, now);
+            if case == "dry" { details.forecast.as_mut().unwrap().values.fill(0.0); }
+            if case == "missing" { details.forecast = None; details.fallback = "分钟级预报暂不可用".into(); }
+            if case == "expired" { details.forecast.as_mut().unwrap().epoch -= 8000; }
+            if case == "five-minute" {
+                let forecast = details.forecast.as_mut().unwrap();
+                forecast.step_seconds = 300;
+                forecast.values = (0..24).map(|i| if (16..22).contains(&i) { 0.2 } else { 0.0 }).collect();
+                details.source = "和风天气".into();
+            }
+        }
+        details
+    }
+
+    fn open_precipitation(&mut self, el: &ActiveEventLoop) {
+        if let Some(window) = &self.precipitation_window {
+            window.window.set_minimized(false); window.window.set_visible(true); window.window.focus_window(); window.window.request_redraw(); return;
+        }
+        if let (Some(instance), Some(adapter), Some(gpu)) = (&self.instance, &self.adapter, &self.gpu) {
+            match settings_window::SettingsWindow::new_detail(el, instance, adapter, &gpu.device) {
+                Ok(window) => { self.precipitation_window = Some(window); eprintln!("[precipitation] 已打开独立降水详情窗口"); },
+                Err(error) => { eprintln!("[precipitation] {error}"); self.data.status = "打开降水详情失败".into(); },
+            }
+        }
     }
 
     fn close_location_settings(&mut self) {
@@ -2205,10 +2240,12 @@ impl ApplicationHandler<AppEvent> for App {
         if let Some(host) = &self.desktop { host.show_above_icons(window); }
         if !self.simulating && self.settings.location.is_some() { self.request_weather(true); }
         self.window.as_ref().expect("window").request_redraw();
+        if std::env::args().any(|arg| arg == "--verify-precipitation" || arg == "--precipitation") { let _ = self.proxy.send_event(AppEvent::OpenPrecipitation); }
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, event: AppEvent) {
         match event {
+            AppEvent::OpenPrecipitation => self.open_precipitation(el),
             AppEvent::Show => {
                 eprintln!("[instance] 收到唤醒请求，恢复已有卡片");
                 self.set_visible(true);
@@ -2362,7 +2399,7 @@ impl ApplicationHandler<AppEvent> for App {
         if !self.simulating && !self.fetching && self.settings.location.is_some() && std::time::Instant::now() >= self.next_refresh {
             self.request_weather(false);
         }
-        if !self.visible && self.settings_window.is_none() {
+        if !self.visible && self.settings_window.is_none() && self.precipitation_window.is_none() {
             if !self.simulating && self.settings.location.is_some() && !self.fetching {
                 let mut wake = self.next_refresh;
                 if self.settings.notifications.enabled { wake = wake.min(self.next_notification_check); }
@@ -2381,7 +2418,8 @@ impl ApplicationHandler<AppEvent> for App {
         }
         let now = std::time::Instant::now();
         let widget_deadline = self.last_frame + FRAME_INTERVAL;
-        let settings_deadline = self.settings_window.as_ref().map(|window| window.last_frame + FRAME_INTERVAL);
+        let settings_deadline = self.settings_window.as_ref().map(|window| window.last_frame + FRAME_INTERVAL)
+            .into_iter().chain(self.precipitation_window.as_ref().map(|window| window.last_frame + FRAME_INTERVAL)).min();
         let deadline = match (self.visible, settings_deadline) {
             (true, Some(settings)) => widget_deadline.min(settings),
             (true, None) => widget_deadline,
@@ -2395,6 +2433,9 @@ impl ApplicationHandler<AppEvent> for App {
             if let Some(settings) = &self.settings_window {
                 if now >= settings.last_frame + FRAME_INTERVAL { settings.window.request_redraw(); }
             }
+            if let Some(details) = &self.precipitation_window {
+                if now >= details.last_frame + FRAME_INTERVAL { details.window.request_redraw(); }
+            }
             el.set_control_flow(ControlFlow::WaitUntil(now + FRAME_INTERVAL));
         } else {
             el.set_control_flow(ControlFlow::WaitUntil(deadline));
@@ -2402,6 +2443,21 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: winit::window::WindowId, event: WindowEvent) {
+        if self.precipitation_window.as_ref().is_some_and(|window| window.window.id() == id) {
+            let close = matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) || matches!(&event,
+                WindowEvent::KeyboardInput { event, .. } if event.state == winit::event::ElementState::Pressed && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape));
+            if close { self.precipitation_window = None; eprintln!("[precipitation] 详情已关闭，天气卡片继续运行"); return; }
+            let details = self.precipitation_details();
+            if let (Some(window), Some(gpu)) = (&mut self.precipitation_window, &self.gpu) {
+                window.on_event(&event, &gpu.device);
+                if matches!(event, WindowEvent::RedrawRequested) {
+                    window.draw_detail(&details, &gpu.device, &gpu.queue);
+                    if window.verified { el.exit(); }
+                }
+            }
+            if self.precipitation_window.as_ref().is_some_and(|window| window.close_requested) { self.precipitation_window = None; eprintln!("[precipitation] 详情已关闭，天气卡片继续运行"); }
+            return;
+        }
         if self.settings_window.as_ref().is_some_and(|settings| settings.window.id() == id) {
             let close = matches!(event, WindowEvent::CloseRequested) || matches!(&event,
                 WindowEvent::KeyboardInput { event, .. } if event.state == winit::event::ElementState::Pressed && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape));
@@ -2427,6 +2483,7 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::Destroyed if self.desktop.is_some() => {
                 // Explorer 重建桌面后重新创建子窗口，后台天气和进程继续存活。
                 self.settings_window = None;
+                self.precipitation_window = None;
                 self.surface = None;
                 self.window = None;
                 self.config = None;
@@ -2460,7 +2517,7 @@ impl ApplicationHandler<AppEvent> for App {
                 button: winit::event::MouseButton::Left,
                 ..
             } => {
-                if !self.location_dialog.open {
+                if !self.location_dialog.open && !self.egui_ctx.pointer_latest_pos().is_some_and(|position| card_ui::notice_rect().contains(position)) {
                     if let Some(w) = &self.window { let _ = w.drag_window(); }
                 }
             }
@@ -2572,9 +2629,11 @@ impl App {
             input.screen_rect = Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32)
             ));
+            let mut open_precipitation = false;
             let full_output = self.egui_ctx.run_ui(input, |ctx| {
-                ui(ctx, self.weather, &self.data);
+                open_precipitation = ui(ctx, self.weather, &self.data);
             });
+            if open_precipitation { let _ = self.proxy.send_event(AppEvent::OpenPrecipitation); }
             state.handle_platform_output(window, full_output.platform_output);
             // 使用 egui 本帧的实际 DPI，保持排版、字体栅格化和 scissor 一致。
             let pixels_per_point = full_output.pixels_per_point;
@@ -2796,7 +2855,7 @@ fn main() {
     let verify_real = args.iter().any(|a| a == "--verify-real");
     let verify_settings = args.iter().any(|a| a == "--verify-settings");
     let open_settings = verify_settings || args.iter().any(|a| a == "--settings");
-    let real_mode = verify_real || !(demo || verify_settings || verify_desktop || verify_thunder || verify_scenes || verify_tray || verify_rounding || args.iter().any(|a| a == "--weather"));
+    let real_mode = verify_real || !(demo || verify_settings || verify_desktop || verify_thunder || verify_scenes || verify_tray || verify_rounding || args.iter().any(|a| a == "--weather" || a == "--verify-precipitation"));
     #[cfg(windows)]
     let mut running_instance = if !verifying && !inspect_window && real_mode {
         match single_instance::Instance::acquire("RainReminder.LiveCard") {

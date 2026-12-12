@@ -166,13 +166,14 @@ impl MinuteForecast {
         Some((if snow { Weather::Snow } else { Weather::Rain }, event_at, self.epoch + end as i64 * self.step_seconds))
     }
     pub(crate) fn notice_at(&self, now: i64) -> String {
+        if self.step_seconds <= 0 || self.values.iter().any(|value| !value.is_finite() || *value < 0.0) { return "分钟级预报暂不可用".into(); }
         if now < self.epoch { return "降水预报待生效".into(); }
         let elapsed = ((now - self.epoch) / self.step_seconds) as usize;
         let Some(remaining) = self.values.get(elapsed..) else { return "降水预报待更新".into() };
         if remaining.is_empty() { return "降水预报待更新".into(); }
         let Some(start) = remaining.iter().position(|p| *p > 0.01) else {
             let minutes = (self.epoch + self.values.len() as i64 * self.step_seconds - now + 59) / 60;
-            let duration = if minutes % 60 == 0 { format!("{}小时", minutes / 60) } else { format!("{minutes}分钟") };
+            let duration = friendly_duration(minutes);
             return format!("未来{duration}暂无降水");
         };
         let target = self.epoch + (elapsed + start) as i64 * self.step_seconds;
@@ -185,12 +186,21 @@ impl MinuteForecast {
             let stop = remaining.iter().position(|p| *p <= 0.01);
             return match stop { Some(index) => {
                 let minutes = (self.epoch + (elapsed + index) as i64 * self.step_seconds - now + 59) / 60;
-                format!("正在{kind} · 约{minutes}分钟后停")
+                format!("正在{kind} · 约{}后停", friendly_duration(minutes))
             }, None => format!("正在{kind}") };
         }
         let kind = if snow { "可能下雪" } else if rain { "下雨" } else { "降水" };
         let minutes = (target - now + 59) / 60;
-        format!("约{minutes}分钟后{kind}")
+        format!("约{}后{kind}", friendly_duration(minutes))
+    }
+}
+
+pub(crate) fn friendly_duration(minutes: i64) -> String {
+    let minutes = minutes.max(0);
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes}分钟"),
+        (hours, 0) => format!("{hours}小时"),
+        (hours, minutes) => format!("{hours}小时{minutes}分钟"),
     }
 }
 
@@ -318,6 +328,20 @@ fn parse_snapshot(value: &Value, location: &Location) -> Result<Snapshot, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn precipitation_uses_hours_then_remaining_minutes() {
+        for (minutes, expected) in [(8,"8分钟"), (59,"59分钟"), (60,"1小时"), (80,"1小时20分钟"), (120,"2小时")] {
+            assert_eq!(friendly_duration(minutes), expected);
+        }
+        let mut forecast = MinuteForecast { values: vec![0.0; 120], epoch: 1000, step_seconds: 60, weather: Weather::Rain, future: vec![], description: "雨".into() };
+        forecast.values[80..].fill(0.2);
+        assert_eq!(forecast.notice_at(1000), "约1小时20分钟后下雨");
+        assert_eq!(forecast.notice_at(1000+21*60), "约59分钟后下雨");
+        forecast.values.fill(0.2); forecast.values[80..].fill(0.0);
+        assert_eq!(forecast.notice_at(1000), "正在下雨 · 约1小时20分钟后停");
+        forecast.values.fill(0.0);
+        assert_eq!(forecast.notice_at(1000+20*60), "未来1小时40分钟暂无降水");
+    }
     fn location() -> Location { Location { latitude: 23.2529, longitude: 113.0285, place: "测试地点".into() } }
 
     #[test]

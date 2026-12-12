@@ -28,7 +28,7 @@ impl Default for NotificationConfig {
             rain: true,
             snow: true,
             severe: true,
-            lead_minutes: 20,
+            lead_minutes: 60,
             quiet: true,
             quiet_start: 22,
             quiet_end: 7,
@@ -40,8 +40,8 @@ impl Default for NotificationConfig {
 }
 impl NotificationConfig {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if ![10, 20, 30].contains(&self.lead_minutes) {
-            return Err("通知提前时间请选择 10、20 或 30 分钟".into());
+        if ![10, 20, 30, 60, 120].contains(&self.lead_minutes) {
+            return Err("通知提前时间请选择 10、20、30 分钟或 1、2 小时".into());
         }
         if self.quiet_start > 23
             || self.quiet_end > 23
@@ -147,7 +147,11 @@ impl Engine {
                             if snow { "下雪" } else { "下雨" }
                         )
                     } else {
-                        format!("{} · 约{minutes}分钟后{condition}", snapshot.data.city)
+                        format!(
+                            "{} · 约{}后{condition}",
+                            snapshot.data.city,
+                            crate::weather_data::friendly_duration(minutes)
+                        )
                     };
                     notices.push(Notice {
                         kind: if snow { "snow" } else { "rain" }.into(),
@@ -482,6 +486,20 @@ mod tests {
         CardData,
         weather_data::{Location, MinuteForecast},
     };
+    #[test]
+    fn hourly_lead_time_produces_human_readable_notifications() {
+        let (mut settings, mut snapshot, now) = fixture();
+        settings.notifications.lead_minutes = 120;
+        let forecast = snapshot.nowcast.as_mut().unwrap();
+        forecast.values.fill(0.0);
+        forecast.values[80..100].fill(0.2);
+        let mut engine = Engine::default();
+        let notices = engine.candidates(&settings, &snapshot, now);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].title.contains("约1小时20分钟后下雨"));
+        settings.notifications.lead_minutes = 60;
+        assert!(engine.candidates(&settings, &snapshot, now).is_empty());
+    }
     fn fixture() -> (Settings, Snapshot, i64) {
         let now = 1800000000;
         let settings = Settings {

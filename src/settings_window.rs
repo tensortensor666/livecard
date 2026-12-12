@@ -20,6 +20,8 @@ pub(crate) struct SettingsWindow {
     verify: bool,
     verification_page: usize,
     pub verified: bool,
+    detail: bool,
+    pub close_requested: bool,
 }
 
 impl SettingsWindow {
@@ -29,16 +31,47 @@ impl SettingsWindow {
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
     ) -> Result<Self, String> {
+        Self::new_kind(el, instance, adapter, device, false)
+    }
+
+    pub(crate) fn new_detail(
+        el: &ActiveEventLoop,
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+    ) -> Result<Self, String> {
+        Self::new_kind(el, instance, adapter, device, true)
+    }
+
+    fn new_kind(
+        el: &ActiveEventLoop,
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        detail: bool,
+    ) -> Result<Self, String> {
         let attrs = Window::default_attributes()
-            .with_title("天气卡片 · 设置")
-            .with_inner_size(
-                if std::env::args().any(|arg| arg == "--verify-settings-compact") {
-                    LogicalSize::new(680.0, 540.0)
+            .with_title(if detail {
+                "天气卡片 · 降水预报"
+            } else {
+                "天气卡片 · 设置"
+            })
+            .with_inner_size(if detail {
+                if std::env::args().any(|arg| arg == "--verify-precipitation-compact") {
+                    LogicalSize::new(480.0, 460.0)
                 } else {
-                    LogicalSize::new(760.0, 740.0)
-                },
-            )
-            .with_min_inner_size(LogicalSize::new(680.0, 540.0))
+                    LogicalSize::new(620.0, 650.0)
+                }
+            } else if std::env::args().any(|arg| arg == "--verify-settings-compact") {
+                LogicalSize::new(680.0, 540.0)
+            } else {
+                LogicalSize::new(760.0, 740.0)
+            })
+            .with_min_inner_size(if detail {
+                LogicalSize::new(480.0, 460.0)
+            } else {
+                LogicalSize::new(680.0, 540.0)
+            })
             .with_theme(Some(winit::window::Theme::Light))
             .with_decorations(true)
             .with_transparent(false)
@@ -86,7 +119,13 @@ impl SettingsWindow {
             .get_default_config(adapter, size.width, size.height)
             .ok_or("设置窗口图形初始化失败")?;
         config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
-        let verify = std::env::args().any(|arg| arg == "--verify-settings");
+        let verify = std::env::args().any(|arg| {
+            arg == if detail {
+                "--verify-precipitation"
+            } else {
+                "--verify-settings"
+            }
+        });
         if verify {
             if !surface
                 .get_capabilities(adapter)
@@ -100,6 +139,13 @@ impl SettingsWindow {
         surface.configure(device, &config);
         let ctx = crate::create_egui_context();
         crate::location_ui::configure_style(&ctx);
+        if detail {
+            ctx.global_style_mut(|style| {
+                style.visuals = egui::Visuals::dark();
+                style.visuals.override_text_color = Some(egui::Color32::from_rgb(235, 242, 249));
+                style.spacing.item_spacing = egui::vec2(10.0, 10.0);
+            });
+        }
         let state = State::new(
             ctx.clone(),
             egui::ViewportId::ROOT,
@@ -123,6 +169,8 @@ impl SettingsWindow {
             verify,
             verification_page: 0,
             verified: false,
+            detail,
+            close_requested: false,
         })
     }
 
@@ -148,8 +196,28 @@ impl SettingsWindow {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<Action> {
+        self.draw_frame(form, None, device, queue)
+    }
+
+    pub(crate) fn draw_detail(
+        &mut self,
+        details: &crate::precipitation_ui::Details,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        self.draw_frame(&mut LocationDialog::default(), Some(details), device, queue);
+    }
+
+    fn draw_frame(
+        &mut self,
+        form: &mut LocationDialog,
+        details: Option<&crate::precipitation_ui::Details>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<Action> {
         self.last_frame = std::time::Instant::now();
         if self.verify
+            && !self.detail
             && self.frames == 0
             && std::env::args().any(|arg| arg == "--verify-settings-states")
         {
@@ -179,7 +247,12 @@ impl SettingsWindow {
         let output = self
             .ctx
             .run_ui(self.state.take_egui_input(&self.window), |ctx| {
-                action = form.draw(ctx);
+                if let Some(details) = details {
+                    self.close_requested =
+                        crate::precipitation_ui::draw(ctx, details, chrono::Utc::now().timestamp());
+                } else {
+                    action = form.draw(ctx);
+                }
             });
         self.state
             .handle_platform_output(&self.window, output.platform_output);
@@ -230,7 +303,32 @@ impl SettingsWindow {
                 .into_iter()
                 .chain(std::iter::once(encoder.finish())),
         );
-        if self.verify && !self.verified && self.frames >= 6 && self.frames % 4 == 2 {
+        if self.verify && self.detail && !self.verified && self.frames >= 6 {
+            let details = details.expect("降水验证数据");
+            let case = std::env::args()
+                .find_map(|arg| arg.strip_prefix("--detail-case=").map(str::to_owned))
+                .unwrap_or_else(|| "rain".into());
+            capture(
+                &frame.texture,
+                device,
+                queue,
+                &format!(
+                    "verified-precipitation-{case}{}.png",
+                    if std::env::args().any(|arg| arg == "--verify-precipitation-compact") {
+                        "-compact"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            self.verified = true;
+            println!("降水详情 GPU 验证通过：{case}，摘要、趋势、时间、来源与有效范围，独立窗口");
+            if case == "missing" || case == "expired" {
+                assert!(details.series(chrono::Utc::now().timestamp()).is_none());
+            }
+        }
+        if self.verify && !self.detail && !self.verified && self.frames >= 6 && self.frames % 4 == 2
+        {
             let states = std::env::args().any(|arg| arg == "--verify-settings-states");
             let name = [
                 "weather",

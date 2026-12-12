@@ -594,14 +594,16 @@ impl LocationDialog {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("提前时间").size(12.0).color(INK));
-                        for minutes in [10, 20, 30] {
+                        for minutes in [10, 20, 30, 60, 120] {
                             let active = self.notifications.lead_minutes == minutes;
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(format!("{minutes} 分钟"))
-                                            .size(12.0)
-                                            .color(if active { BLUE } else { MUTED }),
+                                        RichText::new(crate::weather_data::friendly_duration(
+                                            minutes as i64,
+                                        ))
+                                        .size(12.0)
+                                        .color(if active { BLUE } else { MUTED }),
                                     )
                                     .fill(if active {
                                         Color32::from_rgb(233, 241, 255)
@@ -610,7 +612,7 @@ impl LocationDialog {
                                     })
                                     .stroke(Stroke::new(1.0, if active { BLUE } else { LINE }))
                                     .corner_radius(7)
-                                    .min_size(egui::vec2(67.0, 30.0)),
+                                    .min_size(egui::vec2(54.0, 30.0)),
                                 )
                                 .clicked()
                             {

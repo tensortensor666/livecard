@@ -104,7 +104,12 @@ fn snow_icon(p: &Painter, center: egui::Pos2, color: Color32) {
     }
 }
 
-pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) {
+pub(crate) fn notice_rect() -> Rect {
+    Rect::from_min_size(pos2(24.0, 160.0), vec2(432.0, 35.0))
+}
+
+pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) -> bool {
+    let mut open_details = false;
     egui::Area::new(egui::Id::unique("weather-ui"))
         .fixed_pos(pos2(0.0, 0.0))
         .movable(false)
@@ -140,30 +145,30 @@ pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) {
             );
             text(
                 22.0,
-                47.0,
+                40.0,
                 Align2::LEFT_TOP,
                 &temperature(data.temp),
-                91.0,
-                true,
+                80.0,
+                false,
                 255,
                 245.0,
             );
             text(
-                388.0,
-                57.0,
-                Align2::RIGHT_TOP,
+                26.0,
+                132.0,
+                Align2::LEFT_TOP,
                 &data.summary,
-                24.0,
+                19.0,
                 false,
                 255,
-                155.0,
+                160.0,
             );
             text(
-                456.0,
-                104.0,
-                Align2::RIGHT_TOP,
+                164.0,
+                132.0,
+                Align2::LEFT_TOP,
                 &format!("{} / {}", temperature(data.hi), temperature(data.lo)),
-                18.0,
+                17.0,
                 false,
                 220,
                 160.0,
@@ -186,19 +191,30 @@ pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) {
             } else {
                 Color32::from_rgb(255, 229, 178)
             };
-            let notice_rect = Rect::from_min_size(pos2(24.0, 146.0), vec2(432.0, 43.0));
+            let notice_rect = notice_rect();
+            let response = ui
+                .interact(
+                    notice_rect,
+                    ui.scope_id().with("precipitation-details"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("查看降水趋势");
+            open_details = response.clicked();
             p.rect(
                 notice_rect,
                 11.0,
-                if quiet {
-                    Color32::from_black_alpha(16)
+                Color32::from_white_alpha(if response.hovered() {
+                    22
+                } else if quiet {
+                    7
                 } else {
-                    Color32::from_black_alpha(40)
-                },
-                Stroke::new(1.0, white(if quiet { 22 } else { 55 })),
+                    14
+                }),
+                Stroke::NONE,
                 egui::StrokeKind::Inside,
             );
-            let icon_center = pos2(44.0, 167.5);
+            let icon_center = pos2(44.0, 177.5);
             if quiet {
                 p.circle_stroke(icon_center, 8.0, Stroke::new(1.5, accent));
                 if notice.contains("暂无") {
@@ -227,13 +243,21 @@ pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) {
             }
             fitted_text(
                 p,
-                pos2(63.0, 167.5),
+                pos2(63.0, 177.5),
                 Align2::LEFT_CENTER,
                 notice,
-                18.0,
+                17.0,
                 !quiet,
                 accent,
-                378.0,
+                354.0,
+            );
+            p.line_segment(
+                [pos2(436.0, 172.5), pos2(441.0, 177.5)],
+                Stroke::new(1.5, white(155)),
+            );
+            p.line_segment(
+                [pos2(441.0, 177.5), pos2(436.0, 182.5)],
+                Stroke::new(1.5, white(155)),
             );
 
             for (i, (label, temp, _)) in data.hourly.iter().enumerate() {
@@ -254,7 +278,7 @@ pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) {
                     Align2::CENTER_TOP,
                     &temperature(*temp),
                     20.0,
-                    true,
+                    false,
                     245,
                     70.0,
                 );
@@ -324,7 +348,7 @@ pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) {
                     Align2::RIGHT_TOP,
                     &temperature(*hi),
                     18.0,
-                    true,
+                    false,
                     245,
                     56.0,
                 );
@@ -397,11 +421,45 @@ pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) {
                 });
             }
         });
+    open_details
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clicking_precipitation_strip_opens_details() {
+        let ctx = crate::create_egui_context();
+        let data = crate::card_data(Weather::Rain);
+        let pointer = notice_rect().center();
+        let mut clicked = false;
+        for events in [
+            vec![],
+            vec![egui::Event::PointerMoved(pointer)],
+            vec![egui::Event::PointerButton {
+                pos: pointer,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: pointer,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 540.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |root| {
+                clicked |= show(root, Weather::Rain, &data);
+            });
+        }
+        assert!(clicked, "降水提醒条未响应真实指针按下和释放事件");
+    }
     #[test]
     fn status_priority_preserves_errors_and_updating_cached_data() {
         assert_eq!(status_kind("更新失败 · 显示缓存天气"), StatusKind::Failed);

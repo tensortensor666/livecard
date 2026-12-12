@@ -525,7 +525,7 @@ mod tests {
         assert_eq!(forecast.notice_at(start), "约10分钟后可能下雪");
         assert_eq!(forecast.notice_at(start + 120), "约8分钟后可能下雪");
         assert_eq!(forecast.notice_at(start + 600), "正在下雪 · 约10分钟后停");
-        assert_eq!(forecast.notice_at(start + 1200), "未来100分钟暂无降水");
+        assert_eq!(forecast.notice_at(start + 1200), "未来1小时40分钟暂无降水");
         assert_eq!(forecast.notice_at(start + 7200), "降水预报待更新");
         let mut invalid = value;
         invalid["minutely"][1]["fxTime"] = invalid["minutely"][0]["fxTime"].clone();
