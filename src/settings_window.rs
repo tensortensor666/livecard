@@ -218,7 +218,7 @@ impl SettingsWindow {
                 .chain(std::iter::once(encoder.finish())),
         );
         if self.verify && !self.verified && self.frames >= 6 && self.frames % 4 == 2 {
-            let name = ["weather", "location", "updates"][self.verification_page];
+            let name = ["weather", "location", "updates", "notifications"][self.verification_page];
             let suffix = if std::env::args().any(|arg| arg == "--verify-settings-compact") {
                 "-compact"
             } else {
@@ -231,16 +231,17 @@ impl SettingsWindow {
                 &format!("verified-settings-{name}{suffix}.png"),
             );
             self.verification_page += 1;
-            if self.verification_page == 3 {
+            if self.verification_page == 4 {
                 self.verified = true;
                 println!(
-                    "设置界面渲染验证通过：天气服务、位置管理、更新与提醒，三个页面已保存 GPU 截图"
+                    "设置界面渲染验证通过：天气服务、位置管理、更新与提醒、通知设置，四个页面已保存 GPU 截图"
                 );
             } else {
                 form.page = [
                     crate::location_ui::SettingsPage::Weather,
                     crate::location_ui::SettingsPage::Location,
                     crate::location_ui::SettingsPage::Updates,
+                    crate::location_ui::SettingsPage::Notifications,
                 ][self.verification_page];
             }
         }

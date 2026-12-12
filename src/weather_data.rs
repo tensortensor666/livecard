@@ -34,16 +34,18 @@ pub(crate) struct Settings {
     pub refresh_minutes: u64,
     pub provider: WeatherProvider,
     pub qweather: QWeatherConfig,
+    pub notifications: crate::notifications::NotificationConfig,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { location: None, network_location: false, refresh_minutes: 5, provider: WeatherProvider::default(), qweather: QWeatherConfig::default() } }
+    fn default() -> Self { Self { location: None, network_location: false, refresh_minutes: 5, provider: WeatherProvider::default(), qweather: QWeatherConfig::default(), notifications: Default::default() } }
 }
 
 impl Settings {
     pub fn validate(&self) -> Result<(), String> {
         self.location.as_ref().ok_or("请填写经纬度或先进行网络定位")?.validate()?;
         if !(1..=60).contains(&self.refresh_minutes) { return Err("刷新间隔须在 1 到 60 分钟之间".into()); }
+        self.notifications.validate()?;
         Ok(())
     }
 
@@ -130,8 +132,9 @@ fn parse_location(value: &Value) -> Result<Location, String> {
     Ok(location)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
+    pub updated_at: i64,
     pub weather: Weather,
     pub data: CardData,
     pub location: Location,
@@ -140,7 +143,7 @@ pub(crate) struct Snapshot {
     pub(crate) unavailable_notice: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct MinuteForecast {
     pub(crate) values: Vec<f32>,
     pub(crate) epoch: i64,
@@ -151,6 +154,17 @@ pub(crate) struct MinuteForecast {
 }
 
 impl MinuteForecast {
+    pub(crate) fn precipitation_event_at(&self, now: i64) -> Option<(Weather, i64, i64)> {
+        if self.step_seconds <= 0 || self.values.is_empty() || self.values.iter().any(|v| !v.is_finite() || *v < 0.0) { return None; }
+        let elapsed = ((now - self.epoch).max(0) / self.step_seconds) as usize;
+        let remaining = self.values.get(elapsed..)?;
+        let start = remaining.iter().position(|p| *p > 0.01)?;
+        let event_at = self.epoch + (elapsed + start) as i64 * self.step_seconds;
+        let end = remaining[start..].iter().position(|p| *p <= 0.01).map(|i| elapsed + start + i).unwrap_or(self.values.len());
+        let nearest = self.future.iter().min_by_key(|(t, _)| (*t - event_at).abs()).filter(|(t, _)| (*t - event_at).abs() <= 3600).map(|(_, weather)| *weather);
+        let snow = nearest == Some(Weather::Snow) || (!matches!(nearest, Some(Weather::Rain | Weather::Thunder)) && (self.weather == Weather::Snow || self.description.contains('雪')));
+        Some((if snow { Weather::Snow } else { Weather::Rain }, event_at, self.epoch + end as i64 * self.step_seconds))
+    }
     pub(crate) fn notice_at(&self, now: i64) -> String {
         if now < self.epoch { return "降水预报待生效".into(); }
         let elapsed = ((now - self.epoch) / self.step_seconds) as usize;
@@ -283,6 +297,7 @@ fn parse_snapshot(value: &Value, location: &Location) -> Result<Snapshot, String
         })
     } else { None };
     let mut snapshot = Snapshot {
+        updated_at: epoch,
         weather,
         location: location.clone(),
         description: result["minutely"]["description"].as_str().or_else(|| result["forecast_keypoint"].as_str()).unwrap_or("").into(),

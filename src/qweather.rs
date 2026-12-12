@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fmt, time::Duration};
 
+pub(crate) fn cooldown_remaining(last: Option<std::time::Instant>, now: std::time::Instant) -> Option<u64> {
+    last.map(|last| now.saturating_duration_since(last).as_secs()).filter(|elapsed| *elapsed < 300).map(|elapsed| 300 - elapsed)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum WeatherProvider {
@@ -368,6 +372,7 @@ fn parse_snapshot_at(
         }
     }
     let mut snapshot = Snapshot {
+        updated_at: update.timestamp(),
         weather,
         location: location.clone(),
         description,
@@ -399,6 +404,15 @@ fn parse_snapshot_at(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn refresh_cooldown_has_an_exact_five_minute_boundary() {
+        let start = std::time::Instant::now();
+        assert_eq!(cooldown_remaining(None, start), None);
+        assert_eq!(cooldown_remaining(Some(start), start), Some(300));
+        assert_eq!(cooldown_remaining(Some(start), start + Duration::from_secs(299)), Some(1));
+        assert_eq!(cooldown_remaining(Some(start), start + Duration::from_secs(300)), None);
+    }
 
     fn fixtures() -> (Value, Value, Value, Location, DateTime<FixedOffset>) {
         let clock = time(&json!("2026-12-07T23:30+08:00")).unwrap();

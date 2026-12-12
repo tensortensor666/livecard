@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/dist/
 
 # Runtime logs and generated verification screenshots
 *.log
@@ -9,6 +10,8 @@
 /config.json
 /settings.json
 /widget-position.json
+/weather-cache.json
+/notification-history.json
 
 # Local workspace metadata and backups
 /.workbuddy*

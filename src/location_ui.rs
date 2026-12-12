@@ -15,6 +15,7 @@ pub(crate) enum SettingsPage {
     Weather,
     Location,
     Updates,
+    Notifications,
 }
 
 impl SettingsPage {
@@ -23,6 +24,7 @@ impl SettingsPage {
             Self::Weather => "天气服务",
             Self::Location => "位置管理",
             Self::Updates => "更新与提醒",
+            Self::Notifications => "通知设置",
         }
     }
     fn subtitle(self) -> &'static str {
@@ -30,6 +32,7 @@ impl SettingsPage {
             Self::Weather => "连接天气数据，让桌面卡片保持准确。",
             Self::Location => "选择你关心的地点，获取附近的天气。",
             Self::Updates => "按你的节奏更新天气，提前了解降水变化。",
+            Self::Notifications => "雨雪来临前提醒你，夜间保持安静。",
         }
     }
 }
@@ -47,6 +50,7 @@ pub(crate) struct LocationDialog {
     pub map_link: String,
     pub provider: WeatherProvider,
     pub qweather: QWeatherConfig,
+    pub notifications: crate::notifications::NotificationConfig,
     pub page: SettingsPage,
     show_key: bool,
 }
@@ -54,6 +58,7 @@ pub(crate) struct LocationDialog {
 pub(crate) enum Action {
     Locate,
     Save(Settings),
+    TestNotification,
 }
 
 impl LocationDialog {
@@ -79,6 +84,7 @@ impl LocationDialog {
             network_location: settings.network_location,
             provider: settings.provider,
             qweather: settings.qweather.clone(),
+            notifications: settings.notifications.clone(),
             ..Self::default()
         };
     }
@@ -115,6 +121,7 @@ impl LocationDialog {
                 api_key: self.qweather.api_key.trim().to_owned(),
                 minutely: self.qweather.minutely,
             },
+            notifications: self.notifications.clone(),
         };
         settings.validate()?;
         Ok(settings)
@@ -175,6 +182,7 @@ impl LocationDialog {
                     SettingsPage::Weather,
                     SettingsPage::Location,
                     SettingsPage::Updates,
+                    SettingsPage::Notifications,
                 ] {
                     let active = self.page == page;
                     let fill = if active { BLUE } else { NAV };
@@ -280,6 +288,7 @@ impl LocationDialog {
                         SettingsPage::Weather => "weather",
                         SettingsPage::Location => "location",
                         SettingsPage::Updates => "updates",
+                        SettingsPage::Notifications => "notifications",
                     })
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -302,6 +311,7 @@ impl LocationDialog {
                             SettingsPage::Weather => self.weather_page(ui),
                             SettingsPage::Location => self.location_page(ui, &mut action),
                             SettingsPage::Updates => self.updates_page(ui),
+                            SettingsPage::Notifications => self.notifications_page(ui, &mut action),
                         }
                     });
             });
@@ -509,6 +519,94 @@ impl LocationDialog {
                 });
                 ui.label(
                     RichText::new("IP 定位为大致位置，代理可能影响结果；保存前请核对。")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            },
+        );
+    }
+
+    fn notifications_page(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        section(
+            ui,
+            "Windows 系统通知",
+            "卡片隐藏时也会提醒；模拟天气不会发送通知",
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut self.notifications.enabled,
+                        RichText::new("开启天气通知").strong().color(INK),
+                    );
+                    if ui
+                        .add(secondary_button("测试通知"))
+                        .on_hover_text("立即测试，不保存设置，不受免打扰限制")
+                        .clicked()
+                    {
+                        *action = Some(Action::TestNotification);
+                    }
+                });
+                ui.add_enabled_ui(self.notifications.enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.notifications.rain, "降雨");
+                        ui.checkbox(&mut self.notifications.snow, "降雪");
+                        ui.checkbox(&mut self.notifications.severe, "恶劣天气");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("提前提醒");
+                        for minutes in [10, 20, 30] {
+                            ui.selectable_value(
+                                &mut self.notifications.lead_minutes,
+                                minutes,
+                                format!("{minutes} 分钟"),
+                            );
+                        }
+                    });
+                });
+                ui.label(RichText::new("雨雪提醒需要有效的分钟预报；雷雨、大雨、大雪等提醒依据天气实况，并非官方预警。点击通知可显示卡片。").size(11.0).color(MUTED));
+            },
+        );
+        section(
+            ui,
+            "免打扰",
+            "同一降水过程去重，恶劣天气等级提高时再次提醒",
+            |ui| {
+                ui.checkbox(&mut self.notifications.quiet, "启用免打扰时段");
+                ui.add_enabled_ui(self.notifications.quiet, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut self.notifications.quiet_start).range(0..=23),
+                        );
+                        ui.label("时 至");
+                        ui.add(
+                            egui::DragValue::new(&mut self.notifications.quiet_end).range(0..=23),
+                        );
+                        ui.label("时");
+                    });
+                });
+                ui.label(RichText::new("默认 22:00～07:00；开始与结束相同表示全天可提醒。所有自动通知均遵守免打扰。").size(11.0).color(MUTED));
+            },
+        );
+        section(
+            ui,
+            "每日天气简报",
+            "使用电脑本地时间，每天最多一次",
+            |ui| {
+                ui.checkbox(&mut self.notifications.daily, "发送每日简报");
+                ui.add_enabled_ui(self.notifications.daily, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut self.notifications.daily_hour).range(0..=23),
+                        );
+                        ui.label("时");
+                        ui.add(
+                            egui::DragValue::new(&mut self.notifications.daily_minute)
+                                .range(0..=59),
+                        );
+                        ui.label("分");
+                    });
+                });
+                ui.label(
+                    RichText::new("需保持程序运行并获得新鲜天气；超过设定时间一小时不补发。")
                         .size(11.0)
                         .color(MUTED),
                 );

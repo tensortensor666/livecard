@@ -27,6 +27,11 @@ mod qweather;
 mod location_ui;
 mod settings_window;
 mod autostart;
+mod diagnostics;
+mod weather_cache;
+mod notifications;
+#[cfg(windows)]
+mod single_instance;
 #[cfg(windows)]
 mod desktop;
 
@@ -112,7 +117,7 @@ enum SceneKind {
     Haze,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 enum Weather {
     Sunny,
     Cloudy,
@@ -191,7 +196,7 @@ fn weather_tray_icon(weather: Weather) -> Option<tray_icon::Icon> {
     load_rgba(bytes).and_then(|(rgba, w, h)| tray_icon::Icon::from_rgba(rgba, w, h).ok())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct CardData {
     city: String,
     summary: String,
@@ -1569,6 +1574,7 @@ fn ui(ctx: &egui::Context, _weather: Weather, data: &CardData) {
 // ---------------------------------------------------------------------------
 
 enum AppEvent {
+    Show,
     Menu(MenuEvent),
     Tray(TrayIconEvent),
     VerifyVisibility(bool),
@@ -1655,6 +1661,10 @@ struct App {
     last_qweather_request: Option<std::time::Instant>,
     next_refresh: std::time::Instant,
     last_real: Option<weather_data::Snapshot>,
+    cached: bool,
+    last_weather_error: String,
+    notifications: notifications::Engine,
+    next_notification_check: std::time::Instant,
     verify_real: bool,
     visible: bool,
     no_egui: bool,
@@ -1677,7 +1687,7 @@ struct App {
 }
 
 impl App {
-    fn new(demo: bool, weather: Weather, no_egui: bool, inspect_window: bool, verify_desktop: bool,
+    fn new(demo: bool, mut weather: Weather, no_egui: bool, inspect_window: bool, verify_desktop: bool,
         verify_tray: bool, verify_rounding: bool, verify_scenes: bool, verify_thunder: bool, real_mode: bool, verify_real: bool, open_settings: bool, proxy: winit::event_loop::EventLoopProxy<AppEvent>,
         menu_handler: tray_icon::menu::MenuEventHandler) -> Self {
         let egui_ctx = create_egui_context();
@@ -1688,7 +1698,12 @@ impl App {
             location_dialog.show_settings(&settings);
             location_dialog.message = settings_error.unwrap_or_default();
         }
-        let data = if real_mode { empty_card(city, "正在获取真实天气…") } else { card_data(weather) };
+        let cached_snapshot = if real_mode && !verify_real { weather_cache::load(&settings) } else { None };
+        let cached = cached_snapshot.is_some();
+        let data = if let Some(snapshot) = &cached_snapshot {
+            weather = snapshot.weather;
+            snapshot.data.clone()
+        } else if real_mode { empty_card(city, "正在获取真实天气…") } else { card_data(weather) };
         Self {
             window: None,
             #[cfg(windows)]
@@ -1740,7 +1755,11 @@ impl App {
             fetching: false,
             last_qweather_request: None,
             next_refresh: std::time::Instant::now(),
-            last_real: None,
+            last_real: cached_snapshot,
+            cached,
+            last_weather_error: String::new(),
+            notifications: notifications::Engine::load(),
+            next_notification_check: std::time::Instant::now(),
             verify_real,
             visible: true,
             no_egui,
@@ -1837,6 +1856,7 @@ impl App {
         }
         self.location_request_id += 1;
         self.location_dialog.show_settings(&self.settings);
+        self.location_dialog.message = self.last_weather_error.clone();
     }
 
     fn close_location_settings(&mut self) {
@@ -1895,7 +1915,12 @@ impl App {
     }
 
     fn request_weather(&mut self, locate_first: bool) {
-        if self.fetching { return; }
+        if self.fetching {
+            self.data.status = "正在更新，请稍候…".into();
+            self.refresh_tray();
+            if let Some(window) = &self.window { window.request_redraw(); }
+            return;
+        }
         if let Err(error) = self.settings.validate_weather() {
             self.data.status = "右键托盘 → 位置设置".into();
             self.open_location_settings();
@@ -1905,7 +1930,11 @@ impl App {
         }
         if self.settings.provider == qweather::WeatherProvider::QWeather {
             let now = std::time::Instant::now();
-            if self.last_qweather_request.is_some_and(|last| now.duration_since(last).as_secs() < 300) {
+            if let Some(remaining) = qweather::cooldown_remaining(self.last_qweather_request, now) {
+                self.data.status = format!("约{}分钟后可刷新", remaining.div_ceil(60));
+                self.next_refresh = self.last_qweather_request.unwrap() + std::time::Duration::from_secs(300);
+                self.refresh_tray();
+                if let Some(window) = &self.window { window.request_redraw(); }
                 return;
             }
             self.last_qweather_request = Some(now);
@@ -1916,7 +1945,7 @@ impl App {
         let proxy = self.proxy.clone();
         self.fetching = true;
         if !self.simulating {
-            self.data.status = if self.last_real.is_some() { "正在更新 · 保留上次天气".into() } else { "正在获取真实天气…".into() };
+            self.data.status = if self.cached { "正在更新 · 显示缓存天气".into() } else if self.last_real.is_some() { "正在更新 · 保留上次天气".into() } else { "正在获取真实天气…".into() };
         }
         self.next_refresh = std::time::Instant::now() + std::time::Duration::from_secs(settings.refresh_seconds());
         self.refresh_tray();
@@ -1931,6 +1960,13 @@ impl App {
 
     fn handle_settings_action(&mut self, action: location_ui::Action) {
         match action {
+            location_ui::Action::TestNotification => {
+                self.location_dialog.message = match notifications::send("LiveCard · 测试通知", "通知已连接。以后雨雪临近时会在这里提醒你，点击可显示天气卡片。", "test") {
+                    Ok(()) => "测试通知已提交给 Windows；若未弹出，请检查系统通知与专注助手设置。".into(),
+                    Err(error) => { eprintln!("[notifications] {error}"); error },
+                };
+                if let Some(settings) = &self.settings_window { settings.window.request_redraw(); }
+            }
             location_ui::Action::Locate => {
                 self.location_request_id += 1;
                 let request_id = self.location_request_id;
@@ -1948,10 +1984,29 @@ impl App {
                 self.weather_request_id += 1;
                 self.fetching = false;
                 self.last_real = None;
+                self.cached = false;
+                self.last_weather_error.clear();
                 self.last_qweather_request = None;
+                self.next_notification_check = std::time::Instant::now();
                 self.use_real_weather();
             }
         }
+    }
+
+    fn check_notifications(&mut self) {
+        if self.simulating || self.cached || !self.settings.notifications.enabled || std::env::args().any(|arg| arg.starts_with("--verify-")) { return; }
+        let Some(snapshot) = &self.last_real else { return; };
+        let now = chrono::Utc::now().timestamp();
+        for notice in self.notifications.candidates(&self.settings, snapshot, now) {
+            match notifications::send(&notice.title, &notice.body, &notice.kind) {
+                Ok(()) => {
+                    eprintln!("[notifications] {}", notice.title);
+                    if let Err(error) = self.notifications.delivered(&notice, now) { eprintln!("[notifications] 保存去重记录失败：{error}"); }
+                }
+                Err(error) => { eprintln!("[notifications] {error}"); }
+            }
+        }
+        if let Err(error) = self.notifications.persist() { eprintln!("[notifications] 保存通知记录失败：{error}"); }
     }
 }
 
@@ -1987,7 +2042,10 @@ impl ApplicationHandler<AppEvent> for App {
             self.desktop = Some(host);
             attrs
         };
-        let window = Arc::new(el.create_window(attrs).expect("create window"));
+        let window = match el.create_window(attrs) {
+            Ok(window) => Arc::new(window),
+            Err(error) => { diagnostics::fatal(&format!("无法创建天气窗口：{error}")); el.exit(); return; }
+        };
         if let Some(monitor) = el.primary_monitor().or_else(|| el.available_monitors().next()) {
             let pos = monitor.position();
             let screen = monitor.size();
@@ -2017,7 +2075,10 @@ impl ApplicationHandler<AppEvent> for App {
             force_fallback_adapter: false,
             ..Default::default()
         }))
-        .expect("adapter");
+        .unwrap_or_else(|error| {
+            diagnostics::fatal(&format!("无法初始化显卡，请检查驱动：{error}"));
+            std::process::exit(1);
+        });
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
             required_features: wgpu::Features::empty(),
@@ -2026,7 +2087,10 @@ impl ApplicationHandler<AppEvent> for App {
             trace: wgpu::Trace::default(),
             memory_hints: Default::default(),
         }))
-        .expect("device");
+        .unwrap_or_else(|error| {
+            diagnostics::fatal(&format!("无法创建图形设备：{error}"));
+            std::process::exit(1);
+        });
 
         let size = window.inner_size();
         let mut config = if let Some(surface) = &surface {
@@ -2104,7 +2168,10 @@ impl ApplicationHandler<AppEvent> for App {
         if let Some(ic) = tray_icon {
             builder = builder.with_icon(ic);
         }
-        let tray = builder.build().ok();
+        let tray = match builder.build() {
+            Ok(tray) => Some(tray),
+            Err(error) => { diagnostics::fatal(&format!("无法创建系统托盘：{error}")); el.exit(); return; }
+        };
         if let Some(tray) = &tray {
             tray.set_show_menu_on_left_click(false);
         }
@@ -2208,6 +2275,11 @@ impl ApplicationHandler<AppEvent> for App {
 
     fn user_event(&mut self, el: &ActiveEventLoop, event: AppEvent) {
         match event {
+            AppEvent::Show => {
+                eprintln!("[instance] 收到唤醒请求，恢复已有卡片");
+                self.set_visible(true);
+                if let Some(settings) = &self.settings_window { settings.window.set_minimized(false); settings.window.focus_window(); }
+            }
             AppEvent::Menu(event) => {
                 if self.quit_item.as_ref().is_some_and(|i| event.id == *i.id()) {
                     el.exit();
@@ -2286,18 +2358,26 @@ impl ApplicationHandler<AppEvent> for App {
                             self.settings.location = Some(snapshot.location.clone());
                             if let Err(error) = weather_data::save_settings(&self.settings) { eprintln!("{error}"); }
                         }
+                        self.cached = false;
+                        self.last_weather_error.clear();
+                        if !std::env::args().any(|arg| arg.starts_with("--verify-")) {
+                            if let Err(error) = weather_cache::save(&self.settings, &snapshot) { eprintln!("[cache] 保存天气失败：{error}"); }
+                        }
                         if !self.simulating {
                             self.switch(snapshot.weather);
                             self.data = snapshot.data.clone();
                             eprintln!("[weather] {} {} {}，五列逐小时、五天预报已更新", self.data.city, self.data.summary, temperature(self.data.temp));
                         }
                         self.last_real = Some(snapshot);
+                        self.check_notifications();
+                        self.next_notification_check = std::time::Instant::now() + std::time::Duration::from_secs(60);
                     }
                     Err(error) => {
                         if self.verify_real { panic!("真实天气验证失败：{error}"); }
                         eprintln!("[weather] {error}");
+                        self.last_weather_error = format!("最近更新失败：{error}");
                         if !self.simulating {
-                            self.data.status = if self.last_real.is_some() { "更新失败 · 显示上次天气".into() } else { "获取失败 · 右键托盘重试".into() };
+                            self.data.status = if self.cached { "更新失败 · 显示缓存天气".into() } else if self.last_real.is_some() { "更新失败 · 显示上次天气".into() } else { "获取失败 · 右键托盘重试".into() };
                         }
                         let retry_seconds = if self.settings.provider == qweather::WeatherProvider::QWeather { self.settings.refresh_seconds() } else { 60 };
                         self.next_refresh = std::time::Instant::now() + std::time::Duration::from_secs(retry_seconds);
@@ -2341,12 +2421,17 @@ impl ApplicationHandler<AppEvent> for App {
             }
         }
         self.sync_settings_window(el);
+        if std::time::Instant::now() >= self.next_notification_check {
+            self.check_notifications();
+            self.next_notification_check = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        }
         if !self.simulating && !self.fetching && self.settings.location.is_some() && std::time::Instant::now() >= self.next_refresh {
             self.request_weather(false);
         }
         if !self.visible && self.settings_window.is_none() {
             if !self.simulating && self.settings.location.is_some() && !self.fetching {
                 let mut wake = self.next_refresh;
+                if self.settings.notifications.enabled { wake = wake.min(self.next_notification_check); }
                 #[cfg(windows)]
                 if self.desktop.is_some() { wake = wake.min(self.next_desktop_check); }
                 el.set_control_flow(ControlFlow::WaitUntil(wake));
@@ -2711,6 +2796,32 @@ fn desktop_output_texture(device: &wgpu::Device, size: PhysicalSize<u32>, format
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let verifying = args.iter().any(|arg| arg.starts_with("--verify-"));
+    let _log = if verifying { None } else {
+        match diagnostics::initialize() {
+            Ok(log) => Some(log),
+            Err(error) => { diagnostics::fatal(&format!("无法创建本地日志：{error}")); std::process::exit(1); }
+        }
+    };
+    if !verifying {
+        let original_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            original_hook(info);
+            diagnostics::fatal(&format!("程序遇到错误，将退出：{info}"));
+        }));
+    }
+    #[cfg(windows)]
+    if args.iter().any(|arg| arg == "--verify-instance") {
+        if let Err(error) = single_instance::verify() { eprintln!("{error}"); std::process::exit(1); }
+        return;
+    }
+    if args.iter().any(|arg| arg == "--verify-notification") {
+        match notifications::send("LiveCard · 通知验证", "雨雪通知已连接到 Windows，点击通知可显示天气卡片。", "verify") {
+            Ok(()) => println!("系统通知验证通过：Windows 接受通知，点击通过应用协议恢复卡片"),
+            Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--verify-autostart") {
         if let Err(error) = autostart::verify() { eprintln!("{error}"); std::process::exit(1); }
         return;
@@ -2752,9 +2863,19 @@ fn main() {
     let verify_settings = args.iter().any(|a| a == "--verify-settings");
     let open_settings = verify_settings || args.iter().any(|a| a == "--settings");
     let real_mode = verify_real || !(demo || verify_settings || verify_desktop || verify_thunder || verify_scenes || verify_tray || verify_rounding || args.iter().any(|a| a == "--weather"));
+    #[cfg(windows)]
+    let mut running_instance = if !verifying && !inspect_window && real_mode {
+        match single_instance::Instance::acquire("RainReminder.LiveCard") {
+            Ok(Some(instance)) => Some(instance),
+            Ok(None) => { eprintln!("[instance] 已唤醒运行中的卡片"); return; }
+            Err(error) => { diagnostics::fatal(&error); std::process::exit(1); }
+        }
+    } else { None };
     let weather = if real_mode { Weather::Dull } else { weather };
     let event_loop = winit::event_loop::EventLoop::<AppEvent>::with_user_event().build().expect("event loop");
     let proxy = event_loop.create_proxy();
+    #[cfg(windows)]
+    if let Some(instance) = &mut running_instance { instance.listen(proxy.clone()); }
     let menu_proxy = proxy.clone();
     let menu_handler: tray_icon::menu::MenuEventHandler = Arc::new(move |event| {
         let _ = menu_proxy.send_event(AppEvent::Menu(event));
