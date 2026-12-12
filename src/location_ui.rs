@@ -23,7 +23,7 @@ impl SettingsPage {
         match self {
             Self::Weather => "天气服务",
             Self::Location => "位置管理",
-            Self::Updates => "更新与提醒",
+            Self::Updates => "更新频率",
             Self::Notifications => "通知设置",
         }
     }
@@ -52,6 +52,8 @@ pub(crate) struct LocationDialog {
     pub qweather: QWeatherConfig,
     pub notifications: crate::notifications::NotificationConfig,
     pub page: SettingsPage,
+    pub notification_feedback: Option<Result<String, String>>,
+    saved: Option<Settings>,
     show_key: bool,
 }
 
@@ -85,8 +87,16 @@ impl LocationDialog {
             provider: settings.provider,
             qweather: settings.qweather.clone(),
             notifications: settings.notifications.clone(),
+            saved: Some(settings.clone()),
             ..Self::default()
         };
+    }
+
+    pub(crate) fn has_changes(&self) -> bool {
+        let Some(saved) = &self.saved else {
+            return true;
+        };
+        self.settings().map_or(true, |settings| settings != *saved)
     }
 
     pub fn set_location(&mut self, location: Location) {
@@ -141,9 +151,10 @@ impl LocationDialog {
             return None;
         }
         let mut action = None;
+        let has_changes = self.has_changes();
         egui::Panel::left("settings-navigation")
             .resizable(false)
-            .exact_size(176.0)
+            .exact_size(164.0)
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(NAV).inner_margin(18.0))
             .show(root, |ui| {
@@ -171,7 +182,7 @@ impl LocationDialog {
                         .size(11.0)
                         .color(Color32::from_rgb(144, 162, 187)),
                 );
-                ui.add_space(36.0);
+                ui.add_space(24.0);
                 ui.label(
                     RichText::new("偏好设置")
                         .size(11.0)
@@ -218,21 +229,29 @@ impl LocationDialog {
             });
         egui::Panel::bottom("settings-actions")
             .resizable(false)
-            .exact_size(82.0)
+            .exact_size(70.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(Color32::WHITE)
                     .stroke(Stroke::new(1.0, LINE))
-                    .inner_margin(egui::Margin::symmetric(28, 18)),
+                    .inner_margin(egui::Margin::symmetric(22, 13)),
             )
             .show(root, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("保存后应用所有更改").size(12.0).color(MUTED));
+                    ui.label(
+                        RichText::new(if has_changes {
+                            "有未保存的更改"
+                        } else {
+                            "设置已保存"
+                        })
+                        .size(12.0)
+                        .color(if has_changes { BLUE } else { MUTED }),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(
-                                !self.locating,
+                                !self.locating && has_changes,
                                 egui::Button::new(
                                     RichText::new("保存并更新")
                                         .size(14.0)
@@ -260,7 +279,7 @@ impl LocationDialog {
                                     .fill(Color32::WHITE)
                                     .stroke(Stroke::new(1.0, LINE))
                                     .corner_radius(9)
-                                    .min_size(egui::vec2(74.0, 42.0)),
+                                    .min_size(egui::vec2(66.0, 42.0)),
                             )
                             .clicked()
                         {
@@ -270,19 +289,17 @@ impl LocationDialog {
                 });
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(CANVAS).inner_margin(28.0))
+            .frame(egui::Frame::new().fill(CANVAS).inner_margin(22.0))
             .show(root, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(10.0, 12.0);
-                ui.label(RichText::new("设置 / 偏好").size(11.0).color(MUTED));
-                ui.add_space(2.0);
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
                 ui.label(
                     RichText::new(self.page.title())
-                        .size(26.0)
+                        .size(23.0)
                         .strong()
                         .color(INK),
                 );
                 ui.label(RichText::new(self.page.subtitle()).size(13.0).color(MUTED));
-                ui.add_space(12.0);
+                ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt(match self.page {
                         SettingsPage::Weather => "weather",
@@ -527,89 +544,152 @@ impl LocationDialog {
     }
 
     fn notifications_page(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
-        section(
-            ui,
-            "Windows 系统通知",
-            "卡片隐藏时也会提醒；模拟天气不会发送通知",
-            |ui| {
-                ui.horizontal(|ui| {
-                    ui.checkbox(
-                        &mut self.notifications.enabled,
-                        RichText::new("开启天气通知").strong().color(INK),
-                    );
+        section(ui, "系统通知", "", |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("开启天气通知").size(13.0).strong().color(INK));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    toggle(ui, &mut self.notifications.enabled, "开启天气通知");
                     if ui
                         .add(secondary_button("测试通知"))
-                        .on_hover_text("立即测试，不保存设置，不受免打扰限制")
+                        .on_hover_text("立即测试，不保存设置，不受应用免打扰限制")
                         .clicked()
                     {
+                        self.notification_feedback = None;
                         *action = Some(Action::TestNotification);
                     }
                 });
+            });
+            if let Some(result) = &self.notification_feedback {
+                let (message, color) = match result {
+                    Ok(message) => (message, Color32::from_rgb(37, 126, 95)),
+                    Err(message) => (message, Color32::from_rgb(178, 70, 55)),
+                };
+                ui.label(RichText::new(message).size(11.0).color(color));
+            }
+        });
+        section(
+            ui,
+            "提醒类型",
+            "同一降水过程不重复提醒",
+            |ui| {
                 ui.add_enabled_ui(self.notifications.enabled, |ui| {
+                    toggle_row(
+                        ui,
+                        "降雨提醒",
+                        "降雨临近时提醒带伞",
+                        &mut self.notifications.rain,
+                    );
+                    toggle_row(
+                        ui,
+                        "降雪提醒",
+                        "根据分钟预报提醒可能降雪",
+                        &mut self.notifications.snow,
+                    );
+                    toggle_row(
+                        ui,
+                        "恶劣天气",
+                        "雷雨、大雨、大雪等实况提醒，非官方预警",
+                        &mut self.notifications.severe,
+                    );
+                    ui.separator();
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.notifications.rain, "降雨");
-                        ui.checkbox(&mut self.notifications.snow, "降雪");
-                        ui.checkbox(&mut self.notifications.severe, "恶劣天气");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("提前提醒");
+                        ui.label(RichText::new("提前时间").size(12.0).color(INK));
                         for minutes in [10, 20, 30] {
-                            ui.selectable_value(
-                                &mut self.notifications.lead_minutes,
-                                minutes,
-                                format!("{minutes} 分钟"),
-                            );
+                            let active = self.notifications.lead_minutes == minutes;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{minutes} 分钟"))
+                                            .size(12.0)
+                                            .color(if active { BLUE } else { MUTED }),
+                                    )
+                                    .fill(if active {
+                                        Color32::from_rgb(233, 241, 255)
+                                    } else {
+                                        Color32::WHITE
+                                    })
+                                    .stroke(Stroke::new(1.0, if active { BLUE } else { LINE }))
+                                    .corner_radius(7)
+                                    .min_size(egui::vec2(67.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                self.notifications.lead_minutes = minutes;
+                            }
                         }
                     });
                 });
-                ui.label(RichText::new("雨雪提醒需要有效的分钟预报；雷雨、大雨、大雪等提醒依据天气实况，并非官方预警。点击通知可显示卡片。").size(11.0).color(MUTED));
-            },
-        );
-        section(
-            ui,
-            "免打扰",
-            "同一降水过程去重，恶劣天气等级提高时再次提醒",
-            |ui| {
-                ui.checkbox(&mut self.notifications.quiet, "启用免打扰时段");
-                ui.add_enabled_ui(self.notifications.quiet, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut self.notifications.quiet_start).range(0..=23),
-                        );
-                        ui.label("时 至");
-                        ui.add(
-                            egui::DragValue::new(&mut self.notifications.quiet_end).range(0..=23),
-                        );
-                        ui.label("时");
-                    });
-                });
-                ui.label(RichText::new("默认 22:00～07:00；开始与结束相同表示全天可提醒。所有自动通知均遵守免打扰。").size(11.0).color(MUTED));
-            },
-        );
-        section(
-            ui,
-            "每日天气简报",
-            "使用电脑本地时间，每天最多一次",
-            |ui| {
-                ui.checkbox(&mut self.notifications.daily, "发送每日简报");
-                ui.add_enabled_ui(self.notifications.daily, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut self.notifications.daily_hour).range(0..=23),
-                        );
-                        ui.label("时");
-                        ui.add(
-                            egui::DragValue::new(&mut self.notifications.daily_minute)
-                                .range(0..=59),
-                        );
-                        ui.label("分");
-                    });
-                });
                 ui.label(
-                    RichText::new("需保持程序运行并获得新鲜天气；超过设定时间一小时不补发。")
+                    RichText::new("雨雪提醒需要有效分钟预报；模拟与缓存天气不发送通知。")
                         .size(11.0)
                         .color(MUTED),
                 );
+            },
+        );
+        section(ui, "免打扰", "所有自动通知遵守此时段", |ui| {
+            toggle_row(
+                ui,
+                "夜间免打扰",
+                "跨午夜生效；相同时间表示全天可提醒",
+                &mut self.notifications.quiet,
+            );
+            ui.add_enabled_ui(
+                self.notifications.enabled && self.notifications.quiet,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("静默时段").size(12.0).color(INK));
+                        hour_select(ui, "quiet-start", &mut self.notifications.quiet_start);
+                        ui.label(RichText::new("—").color(MUTED));
+                        hour_select(ui, "quiet-end", &mut self.notifications.quiet_end);
+                    });
+                },
+            );
+        });
+        section(
+            ui,
+            "每日简报",
+            "按电脑本地时间，每天最多一次",
+            |ui| {
+                ui.add_enabled_ui(self.notifications.enabled, |ui| {
+                    toggle_row(
+                        ui,
+                        "每日天气简报",
+                        "当天温度与天气，需保持程序运行",
+                        &mut self.notifications.daily,
+                    );
+                    ui.add_enabled_ui(self.notifications.daily, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("发送时间").size(12.0).color(INK));
+                            egui::ComboBox::from_id_salt("daily-hour")
+                                .selected_text(format!("{:02}", self.notifications.daily_hour))
+                                .width(60.0)
+                                .height(160.0)
+                                .show_ui(ui, |ui| {
+                                    for hour in 0..24 {
+                                        ui.selectable_value(
+                                            &mut self.notifications.daily_hour,
+                                            hour,
+                                            format!("{hour:02}"),
+                                        );
+                                    }
+                                });
+                            ui.label(":");
+                            egui::ComboBox::from_id_salt("daily-minute")
+                                .selected_text(format!("{:02}", self.notifications.daily_minute))
+                                .width(60.0)
+                                .height(160.0)
+                                .show_ui(ui, |ui| {
+                                    for minute in 0..60 {
+                                        ui.selectable_value(
+                                            &mut self.notifications.daily_minute,
+                                            minute,
+                                            format!("{minute:02}"),
+                                        );
+                                    }
+                                });
+                        });
+                    });
+                });
             },
         );
     }
@@ -715,6 +795,128 @@ impl LocationDialog {
     }
 }
 
+fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(40.0, 23.0), egui::Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, label)
+    });
+    let fill = if *value {
+        BLUE
+    } else {
+        Color32::from_rgb(198, 208, 221)
+    };
+    let fill = if ui.is_enabled() {
+        fill
+    } else {
+        fill.gamma_multiply(0.45)
+    };
+    ui.painter().rect_filled(rect, 12.0, fill);
+    ui.painter().circle_filled(
+        egui::pos2(
+            if *value {
+                rect.right() - 11.5
+            } else {
+                rect.left() + 11.5
+            },
+            rect.center().y,
+        ),
+        8.5,
+        Color32::WHITE,
+    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            13.0,
+            Stroke::new(1.0, BLUE),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response.on_hover_text(if *value {
+        format!("关闭{label}")
+    } else {
+        format!("开启{label}")
+    })
+}
+
+fn toggle_row(ui: &mut egui::Ui, title: &str, description: &str, value: &mut bool) {
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, title)
+    });
+    let painter = ui.painter();
+    for (text, size, color, offset) in [(title, 13.0, INK, 0.0), (description, 11.0, MUTED, 19.0)] {
+        let color = if ui.is_enabled() {
+            color
+        } else {
+            color.gamma_multiply(0.45)
+        };
+        let mut job = egui::text::LayoutJob::simple(
+            text.into(),
+            egui::FontId::proportional(size),
+            color,
+            (rect.width() - 60.0).max(60.0),
+        );
+        job.wrap.max_rows = 1;
+        let galley = painter.layout_job(job);
+        painter.galley(rect.left_top() + egui::vec2(0.0, offset), galley, color);
+    }
+    let switch = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 20.0, rect.center().y),
+        egui::vec2(40.0, 23.0),
+    );
+    let fill = if *value {
+        BLUE
+    } else {
+        Color32::from_rgb(198, 208, 221)
+    };
+    painter.rect_filled(
+        switch,
+        12.0,
+        if ui.is_enabled() {
+            fill
+        } else {
+            fill.gamma_multiply(0.45)
+        },
+    );
+    painter.circle_filled(
+        egui::pos2(
+            if *value {
+                switch.right() - 11.5
+            } else {
+                switch.left() + 11.5
+            },
+            switch.center().y,
+        ),
+        8.5,
+        Color32::WHITE,
+    );
+    if response.has_focus() {
+        painter.rect_stroke(rect, 5.0, Stroke::new(1.0, BLUE), egui::StrokeKind::Inside);
+    }
+    response.on_hover_text(description);
+}
+
+fn hour_select(ui: &mut egui::Ui, id: &str, hour: &mut u8) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(format!("{hour:02}:00"))
+        .width(78.0)
+        .height(160.0)
+        .show_ui(ui, |ui| {
+            for value in 0..24 {
+                ui.selectable_value(hour, value, format!("{value:02}:00"));
+            }
+        });
+}
+
 fn draw_sun(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32) {
     painter.circle_stroke(center, radius * 0.65, Stroke::new(2.0, color));
     for i in 0..8 {
@@ -745,13 +947,13 @@ fn section_card(
         .fill(Color32::WHITE)
         .stroke(Stroke::new(1.0, LINE))
         .corner_radius(12)
-        .inner_margin(18.0)
+        .inner_margin(14.0)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing = egui::vec2(10.0, 9.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(15.0).strong().color(INK));
-                if let Some(badge) = badge {
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 5.0);
+            if let Some(badge) = badge {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).size(15.0).strong().color(INK));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         egui::Frame::new()
                             .fill(Color32::from_rgb(233, 247, 242))
@@ -765,10 +967,14 @@ fn section_card(
                                 );
                             });
                     });
-                }
-            });
-            ui.label(RichText::new(subtitle).size(11.0).color(MUTED));
-            ui.add_space(6.0);
+                });
+            } else {
+                ui.label(RichText::new(title).size(15.0).strong().color(INK));
+            }
+            if !subtitle.is_empty() {
+                ui.label(RichText::new(subtitle).size(11.0).color(MUTED));
+            }
+            ui.add_space(2.0);
             contents(ui);
         });
 }
@@ -910,5 +1116,29 @@ mod tests {
         assert!(form.settings().is_err());
         form.interval = "5".into();
         assert_eq!(form.settings().unwrap().location.unwrap().latitude, 22.5);
+    }
+
+    #[test]
+    fn saved_form_only_becomes_dirty_when_preferences_change() {
+        let settings = Settings {
+            location: Some(Location {
+                latitude: 22.5,
+                longitude: 113.0,
+                place: "家".into(),
+            }),
+            ..Default::default()
+        };
+        let mut form = LocationDialog::default();
+        form.show_settings(&settings);
+        assert!(!form.has_changes());
+        form.page = SettingsPage::Notifications;
+        form.notification_feedback = Some(Ok("测试已提交".into()));
+        assert!(!form.has_changes());
+        form.notifications.rain = !settings.notifications.rain;
+        assert!(form.has_changes());
+        form.notifications.rain = settings.notifications.rain;
+        assert!(!form.has_changes());
+        form.latitude = "无效".into();
+        assert!(form.has_changes());
     }
 }

@@ -30,6 +30,7 @@ mod autostart;
 mod diagnostics;
 mod weather_cache;
 mod notifications;
+mod card_ui;
 #[cfg(windows)]
 mod single_instance;
 #[cfg(windows)]
@@ -59,10 +60,10 @@ const WIDGET_WIDTH: u32 = 360;
 const WIDGET_HEIGHT: u32 = 405;
 const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
 const CONTENT_LEFT: f32 = 24.0;
-const HOURLY_STEP: f32 = 92.0;
+const HOURLY_STEP: f32 = 96.0;
 
 fn hourly_center(index: usize) -> f32 {
-    CONTENT_LEFT + 18.0 + index as f32 * HOURLY_STEP
+    CONTENT_LEFT + 24.0 + index as f32 * HOURLY_STEP
 }
 
 // APK 里运动参数以 dp 给出。卡片按 360dp 宽的手机视图等比缩放。
@@ -1293,7 +1294,7 @@ impl Gpu {
             _ => "ic_haze",
         };
         items.push((icon_key, SpriteInstance {
-            rect: [392.0, 22.0, 56.0, 56.0],
+            rect: [402.0, 47.0, 48.0, 48.0],
             uv: [0.0, 0.0, 1.0, 1.0],
             color: [1.0, 1.0, 1.0, 0.95],
             flags: [0.0, 0.0, 0.0, 0.0],
@@ -1305,10 +1306,22 @@ impl Gpu {
                 "snow" => "ic_snow", "fog" => "ic_fog", _ => "ic_haze",
             };
             items.push((k, SpriteInstance {
-                rect: [hourly_center(i) - 14.0, 190.0, 28.0, 28.0],
+                rect: [hourly_center(i) - 14.0, card_ui::HOURS_ICON_Y, 28.0, 28.0],
                 uv: [0.0, 0.0, 1.0, 1.0],
                 color: [1.0, 1.0, 1.0, 0.95],
                 flags: [0.0, 0.0, 0.0, 0.0],
+            }));
+        }
+
+        for (i, (_, weather, _, _, _)) in data.days.iter().enumerate() {
+            let key = match weather.icon() {
+                "sunny" => "ic_sunny", "mostlycloudy" => "ic_mostlycloudy", "cloudy" => "ic_cloudy",
+                "lightrain" => "ic_lightrain", "thunderstorms" => "ic_thunderstorms",
+                "snow" => "ic_snow", "fog" => "ic_fog", _ => "ic_haze",
+            };
+            items.push((key, SpriteInstance {
+                rect: [96.0, card_ui::DAYS_Y + i as f32 * card_ui::DAY_STEP, 24.0, 24.0],
+                uv: [0.0, 0.0, 1.0, 1.0], color: [1.0, 1.0, 1.0, 0.95], flags: [0.0; 4],
             }));
         }
 
@@ -1485,88 +1498,8 @@ impl Gpu {
 // egui UI（对应 Android View 层）
 // ---------------------------------------------------------------------------
 
-fn ui(ctx: &egui::Context, _weather: Weather, data: &CardData) {
-    egui::Area::new(egui::Id::unique("weather-ui"))
-        .fixed_pos(egui::pos2(0.0, 0.0))
-        .movable(false)
-        .show(ctx, |ui| {
-            ui.set_min_size(egui::vec2(WIDTH as f32, HEIGHT as f32));
-            let p = ui.painter();
-            let white = |a: u8| egui::Color32::from_rgba_unmultiplied(255, 255, 255, a);
-            let bold_family = FontFamily::Name("cjkbold".into());
-
-            // 不要用半透明阴影：在缩放合成后会变成灰边，看起来发虚。
-            let text = |x: f32, y: f32, s: &str, size: f32, a: u8, align: egui::Align2| {
-                let font = egui::FontId::new(size, bold_family.clone());
-                p.text(egui::pos2(x, y), align, s, font, white(a));
-            };
-            let text_bold = |x: f32, y: f32, s: &str, size: f32, a: u8, align: egui::Align2| {
-                let font = egui::FontId::new(size, bold_family.clone());
-                p.text(egui::pos2(x, y), align, s, font, white(a));
-            };
-
-            let city = if data.city.chars().count() > 8 { format!("{}…", data.city.chars().take(7).collect::<String>()) } else { data.city.clone() };
-            text_bold(22.0, 14.0, &city, 26.0, 255, egui::Align2::LEFT_TOP);
-            text_bold(18.0, 42.0, &temperature(data.temp), 104.0, 255, egui::Align2::LEFT_TOP);
-            text_bold(378.0, 26.0, &data.summary, 26.0, 255, egui::Align2::RIGHT_TOP);
-            // 天气图标占据 y=22..78，温度单独放在其下方，留出 12px 布局间距。
-            text(448.0, 90.0, &format!("{} / {}", temperature(data.hi), temperature(data.lo)), 18.0, 250, egui::Align2::RIGHT_TOP);
-            p.text(egui::pos2(448.0, 129.0), egui::Align2::RIGHT_TOP, &data.notice,
-                egui::FontId::new(17.0, bold_family.clone()), white(255));
-
-            // 逐小时
-            for (i, (label, temp, _)) in data.hourly.iter().enumerate() {
-                let cx = hourly_center(i);
-                text(CONTENT_LEFT + i as f32 * HOURLY_STEP, 166.0, label, 18.0, 255, egui::Align2::LEFT_TOP);
-                text(cx, 222.0, &temperature(*temp), 19.0, 255, egui::Align2::CENTER_TOP);
-            }
-            p.line_segment(
-                [egui::pos2(22.0, 262.0), egui::pos2(458.0, 262.0)],
-                egui::Stroke::new(1.0, white(70)),
-            );
-
-            // 多日温度范围条
-            let all_lo = data.days.iter().map(|d| d.3).fold(f32::INFINITY, f32::min);
-            let all_hi = data.days.iter().map(|d| d.4).fold(f32::NEG_INFINITY, f32::max);
-            let span = (all_hi - all_lo).max(1.0);
-            for (i, (day, _, description, lo, hi)) in data.days.iter().enumerate() {
-                let y = 278.0 + i as f32 * 48.0;
-                text(CONTENT_LEFT, y, day, 20.0, 255, egui::Align2::LEFT_TOP);
-                text(116.0, y + 1.0, description, 17.0, 255, egui::Align2::LEFT_TOP);
-                text(256.0, y, &temperature(*lo), 19.0, 255, egui::Align2::RIGHT_TOP);
-
-                if !lo.is_finite() || !hi.is_finite() {
-                    text(456.0, y, &temperature(*hi), 19.0, 255, egui::Align2::RIGHT_TOP);
-                    continue;
-                }
-
-                let bx = 272.0;
-                let bw = 136.0;
-                let bar = egui::Rect::from_min_size(egui::pos2(bx, y + 7.0), egui::vec2(bw, 6.0));
-                p.rect(bar, 3.0, white(45), egui::Stroke::NONE, egui::StrokeKind::Middle);
-                let a = (lo - all_lo) / span;
-                let b = (hi - all_lo) / span;
-                let seg = egui::Rect::from_min_max(
-                    egui::pos2(bx + a * bw, y + 7.0),
-                    egui::pos2(bx + b * bw, y + 13.0),
-                );
-                p.rect(seg, 3.0, egui::Color32::from_rgb(255, 196, 96), egui::Stroke::NONE, egui::StrokeKind::Middle);
-                p.circle_filled(egui::pos2(bx + a * bw + 3.0, y + 10.0), 4.5, egui::Color32::from_rgb(96, 176, 255));
-                p.circle_filled(egui::pos2(bx + b * bw - 3.0, y + 10.0), 4.5, egui::Color32::from_rgb(255, 140, 96));
-                text(456.0, y, &temperature(*hi), 18.0, 255, egui::Align2::RIGHT_TOP);
-            }
-            text(CONTENT_LEFT, 517.0, &data.status, 14.0, 205, egui::Align2::LEFT_TOP);
-            if !data.source.is_empty() {
-                text(458.0, 517.0, &data.source, 14.0, 205, egui::Align2::RIGHT_TOP);
-                let rect = egui::Rect::from_min_max(egui::pos2(355.0, 510.0), egui::pos2(465.0, 539.0));
-                ui.interact(rect, ui.scope_id().with("weather-attribution"), egui::Sense::hover()).on_hover_ui(|ui| {
-                    ui.label(&data.source);
-                    for attribution in &data.attributions {
-                        if attribution.starts_with("https://") { ui.hyperlink(attribution); } else { ui.label(attribution); }
-                    }
-                });
-            }
-        });
+fn ui(ctx: &egui::Context, weather: Weather, data: &CardData) {
+    card_ui::show(ctx, weather, data);
 }
 
 // ---------------------------------------------------------------------------
@@ -1921,6 +1854,7 @@ impl App {
             if let Some(window) = &self.window { window.request_redraw(); }
             return;
         }
+
         if let Err(error) = self.settings.validate_weather() {
             self.data.status = "右键托盘 → 位置设置".into();
             self.open_location_settings();
@@ -1961,10 +1895,10 @@ impl App {
     fn handle_settings_action(&mut self, action: location_ui::Action) {
         match action {
             location_ui::Action::TestNotification => {
-                self.location_dialog.message = match notifications::send("LiveCard · 测试通知", "通知已连接。以后雨雪临近时会在这里提醒你，点击可显示天气卡片。", "test") {
-                    Ok(()) => "测试通知已提交给 Windows；若未弹出，请检查系统通知与专注助手设置。".into(),
-                    Err(error) => { eprintln!("[notifications] {error}"); error },
-                };
+                self.location_dialog.notification_feedback = Some(match notifications::send("LiveCard · 测试通知", "通知已连接。以后雨雪临近时会在这里提醒你，点击可显示天气卡片。", "test") {
+                    Ok(()) => Ok("测试已提交。若未弹出，请检查 Windows 通知设置。".into()),
+                    Err(error) => { eprintln!("[notifications] {error}"); Err(error) },
+                });
                 if let Some(settings) = &self.settings_window { settings.window.request_redraw(); }
             }
             location_ui::Action::Locate => {

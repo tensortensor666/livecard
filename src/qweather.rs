@@ -20,7 +20,7 @@ pub(crate) enum WeatherProvider {
     QWeather,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct QWeatherConfig {
     pub api_host: String,

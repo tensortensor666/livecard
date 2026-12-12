@@ -149,6 +149,19 @@ impl SettingsWindow {
         queue: &wgpu::Queue,
     ) -> Option<Action> {
         self.last_frame = std::time::Instant::now();
+        if self.verify
+            && self.frames == 0
+            && std::env::args().any(|arg| arg == "--verify-settings-states")
+        {
+            form.show_settings(&crate::weather_data::Settings {
+                location: Some(crate::weather_data::Location {
+                    latitude: 22.5,
+                    longitude: 113.0,
+                    place: "界面验证".into(),
+                }),
+                ..Default::default()
+            });
+        }
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
             return None;
@@ -218,7 +231,16 @@ impl SettingsWindow {
                 .chain(std::iter::once(encoder.finish())),
         );
         if self.verify && !self.verified && self.frames >= 6 && self.frames % 4 == 2 {
-            let name = ["weather", "location", "updates", "notifications"][self.verification_page];
+            let states = std::env::args().any(|arg| arg == "--verify-settings-states");
+            let name = [
+                "weather",
+                "location",
+                "updates",
+                "notifications",
+                "notifications-dirty",
+                "notifications-success",
+                "notifications-error",
+            ][self.verification_page];
             let suffix = if std::env::args().any(|arg| arg == "--verify-settings-compact") {
                 "-compact"
             } else {
@@ -231,18 +253,39 @@ impl SettingsWindow {
                 &format!("verified-settings-{name}{suffix}.png"),
             );
             self.verification_page += 1;
-            if self.verification_page == 4 {
+            if self.verification_page == if states { 7 } else { 4 } {
                 self.verified = true;
                 println!(
-                    "设置界面渲染验证通过：天气服务、位置管理、更新与提醒、通知设置，四个页面已保存 GPU 截图"
+                    "设置界面渲染验证通过：天气服务、位置管理、更新频率、通知设置，四个页面已保存 GPU 截图"
                 );
+                if states {
+                    println!(
+                        "通知界面状态验证通过：修改后可保存，测试成功/失败就地反馈，不改变保存状态"
+                    );
+                }
             } else {
-                form.page = [
-                    crate::location_ui::SettingsPage::Weather,
-                    crate::location_ui::SettingsPage::Location,
-                    crate::location_ui::SettingsPage::Updates,
-                    crate::location_ui::SettingsPage::Notifications,
-                ][self.verification_page];
+                if self.verification_page < 4 {
+                    form.page = [
+                        crate::location_ui::SettingsPage::Weather,
+                        crate::location_ui::SettingsPage::Location,
+                        crate::location_ui::SettingsPage::Updates,
+                        crate::location_ui::SettingsPage::Notifications,
+                    ][self.verification_page];
+                } else if self.verification_page == 4 {
+                    assert!(!form.has_changes(), "刚打开的设置被错误标为已修改");
+                    form.notifications.rain = !form.notifications.rain;
+                    assert!(form.has_changes(), "通知开关修改未触发保存状态");
+                } else if self.verification_page == 5 {
+                    form.notifications.rain = !form.notifications.rain;
+                    form.notification_feedback =
+                        Some(Ok("测试已提交。若未弹出，请检查 Windows 通知设置。".into()));
+                    assert!(!form.has_changes(), "测试成功反馈错误地改变了设置");
+                } else if self.verification_page == 6 {
+                    form.notification_feedback = Some(Err(
+                        "Windows 已关闭应用通知，请在系统通知设置中允许 LiveCard。".into(),
+                    ));
+                    assert!(!form.has_changes(), "测试失败反馈错误地改变了设置");
+                }
             }
         }
         for id in &output.textures_delta.free {
