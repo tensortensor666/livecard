@@ -4,9 +4,7 @@ use crate::{
 };
 use egui::{Align2, Color32, FontId, Rect, RichText, Stroke, pos2, vec2};
 
-const INK: Color32 = Color32::from_rgb(235, 242, 249);
-const MUTED: Color32 = Color32::from_rgb(157, 177, 197);
-const ACCENT: Color32 = Color32::from_rgb(112, 196, 242);
+use crate::window_theme::{ACCENT, INK, LINE, MUTED};
 
 pub(crate) struct Details {
     pub city: String,
@@ -142,79 +140,243 @@ fn time_label(timestamp: i64) -> String {
         .unwrap_or_else(|| "--".into())
 }
 
-fn panel(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+fn surface(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(Color32::from_rgb(43, 59, 75))
-        .corner_radius(16)
-        .inner_margin(18.0)
+        .fill(crate::window_theme::GROUP)
+        .corner_radius(12)
+        .inner_margin(14.0)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             contents(ui);
         });
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct TimeSummary {
+    start: String,
+    start_note: String,
+    stop: String,
+    stop_note: String,
+}
+
+fn clock_label(timestamp: i64) -> String {
+    chrono::DateTime::from_timestamp(timestamp, 0)
+        .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_else(|| "--".into())
+}
+
+fn time_summary(details: &Details, now: i64) -> TimeSummary {
+    let unavailable = TimeSummary {
+        start: "—".into(),
+        start_note: "等待有效预报".into(),
+        stop: "—".into(),
+        stop_note: "等待有效预报".into(),
+    };
+    if details.series(now).is_none() {
+        return unavailable;
+    }
+    let Some(forecast) = &details.forecast else {
+        return unavailable;
+    };
+    let Some((_, start, end)) = forecast.precipitation_event_at(now) else {
+        return TimeSummary {
+            start: "暂无降水".into(),
+            start_note: "有效预报范围内".into(),
+            stop: "—".into(),
+            stop_note: "无需停止提醒".into(),
+        };
+    };
+    let (start, start_note) = if start <= now {
+        ("正在降水".into(), "已进入降水时段".into())
+    } else {
+        (
+            clock_label(start),
+            format!("约{}后", friendly_duration((start - now + 59) / 60)),
+        )
+    };
+    let index = ((end - forecast.epoch) / forecast.step_seconds) as usize;
+    let (stop, stop_note) = if index < forecast.values.len() {
+        (
+            clock_label(end),
+            format!("约{}后", friendly_duration((end - now + 59) / 60)),
+        )
+    } else {
+        ("待确定".into(), "当前范围内尚未停止".into())
+    };
+    TimeSummary {
+        start,
+        start_note,
+        stop,
+        stop_note,
+    }
+}
+
+fn time_tile(ui: &mut egui::Ui, label: &str, value: &str, note: &str) {
+    surface(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(RichText::new(label).size(11.0).color(MUTED));
+        ui.label(RichText::new(value).size(23.0).color(INK));
+        ui.label(RichText::new(note).size(11.0).color(MUTED));
+    });
+}
+
 pub(crate) fn draw(root: &mut egui::Ui, details: &Details, now: i64) -> bool {
+    crate::window_theme::background(root);
     let mut close = false;
     egui::Panel::bottom("precipitation-footer")
-        .exact_size(56.0)
+        .exact_size(44.0)
         .show_separator_line(false)
         .frame(
             egui::Frame::new()
-                .fill(Color32::from_rgb(29, 42, 55))
-                .inner_margin(egui::Margin::symmetric(24, 10)),
+                .fill(crate::window_theme::NAV)
+                .inner_margin(egui::Margin::symmetric(24, 7)),
         )
         .show(root, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&details.source).size(12.0).color(MUTED));
+                let updated = if details.demo {
+                    "模拟天气 · 演示数据".into()
+                } else {
+                    format!(
+                        "{} 更新",
+                        details
+                            .updated_at
+                            .map(time_label)
+                            .unwrap_or_else(|| "等待天气数据".into())
+                    )
+                };
+                ui.label(RichText::new(updated).size(11.0).color(MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.button("关闭").clicked();
+                    let response = ui.button(RichText::new("数据说明").color(ACCENT));
+                    let popup = egui::Popup::from_toggle_button_response(&response).width(320.0);
+                    let popup = if std::env::args().any(|arg| arg == "--verify-precipitation-info") { popup.open(true) } else { popup };
+                    popup.show(|ui| {
+                        ui.label(RichText::new(&details.source).size(13.0).color(INK));
+                        if let Some(series) = details.series(now) {
+                            ui.label(RichText::new(if series.converted { "和风天气每5分钟累计降水换算为 mm/h；曲线保持原始5分钟粒度。" } else if details.demo { "模拟天气演示曲线，不能用于实际天气判断。" } else { "彩云天气按原始降水强度 mm/h 展示，保留原始时间粒度。" }).size(12.0).color(MUTED));
+                        } else { ui.label(RichText::new("分钟预报未开启、过期或暂不可用时，无法判断准确降水时间，不据此声称没有降水。").size(12.0).color(MUTED)); }
+                        ui.label(RichText::new("只绘制有效覆盖范围，不外推缺失数据；降雪以“可能”表述，实际天气以当地观测为准。查看详情不会增加接口请求。").size(12.0).color(MUTED));
+                    });
                 });
             });
         });
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_rgb(29, 42, 55)).inner_margin(24.0)).show(root, |ui| {
-        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-        ui.label(RichText::new("降水预报").size(29.0).color(INK));
-        ui.label(RichText::new(format!("{} · {}", details.city, details.summary)).size(14.0).color(MUTED));
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            panel(ui, |ui| {
-                ui.label(RichText::new(details.notice(now)).size(21.0).color(INK));
-                ui.label(RichText::new(if details.demo { "演示趋势，不用于实际提醒".into() } else { format!("{} 更新 · 本地时间", details.updated_at.map(time_label).unwrap_or_else(|| "等待天气数据".into())) }).size(12.0).color(MUTED));
-                if let Some(series) = details.series(now) {
-                    ui.add_space(6.0);
-                    draw_chart(ui, &series);
-                    ui.label(RichText::new(if series.converted { "每5分钟累计降水折算为 mm/h；曲线保持原始5分钟粒度。".into() } else { format!("降水强度 mm/h · {}分钟粒度", series.step_minutes) }).size(11.0).color(MUTED));
-                    let remaining = series.minutes.ceil() as i64;
-                    ui.label(RichText::new(format!("有效预报覆盖未来{}，不外推缺失的时段。", friendly_duration(remaining))).size(11.0).color(MUTED));
-                } else {
-                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 150.0), egui::Sense::hover());
-                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "暂无可绘制的有效降水数据", FontId::proportional(16.0), MUTED);
-                    ui.label(RichText::new("分钟预报未开启、过期或暂不可用时，无法判断准确降水时间。可通过托盘刷新或检查天气服务设置。").size(12.0).color(MUTED));
-                }
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(24.0),
+        )
+        .show(root, |ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 9.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{} · {}", details.city, details.summary))
+                        .size(12.0)
+                        .color(MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::Frame::new()
+                        .fill(crate::window_theme::GROUP)
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(7, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(if details.demo {
+                                    "演示数据"
+                                } else {
+                                    &details.source
+                                })
+                                .size(10.0)
+                                .color(MUTED),
+                            );
+                        });
+                });
             });
-            panel(ui, |ui| {
-                ui.label(RichText::new("降水时间").size(15.0).color(INK));
-                if details.series(now).is_some() {
-                    if let Some((weather, start, end)) = details.forecast.as_ref().and_then(|f| f.precipitation_event_at(now)) {
-                        let started = start <= now;
-                        let start_text = if started { "正在降水".into() } else { format!("预计约{}后{}", friendly_duration((start - now + 59) / 60), if weather == Weather::Snow { "可能下雪" } else { "下雨" }) };
-                        ui.label(RichText::new(start_text).size(14.0).color(ACCENT));
-                        let forecast = details.forecast.as_ref().unwrap();
-                        let index = ((end - forecast.epoch) / forecast.step_seconds) as usize;
-                        if index < forecast.values.len() {
-                            ui.label(RichText::new(format!("预计停止：{}（约{}后）", time_label(end), friendly_duration((end - now + 59) / 60))).size(13.0).color(MUTED));
-                        } else { ui.label(RichText::new("当前预报范围内尚未看到停止时间").size(13.0).color(MUTED)); }
-                    } else { ui.label(RichText::new("有效预报范围内暂无降水").size(14.0).color(ACCENT)); }
-                } else { ui.label(RichText::new("等待有效分钟预报，暂不显示开始或停止时间").size(13.0).color(MUTED)); }
-            });
-            ui.label(RichText::new("预报随天气变化更新；点击卡片查看详情不会增加接口调用。降雪以“可能”表述，实际天气请以当地观测为准。").size(11.0).color(MUTED));
+            ui.label(RichText::new("未来两小时").size(20.0).color(INK));
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(44.0, 52.0), egui::Sense::hover());
+                        crate::window_theme::rain_icon(
+                            ui.painter(),
+                            rect.center(),
+                            details.notice(now).contains('雪'),
+                        );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(RichText::new(details.notice(now)).size(23.0).color(INK));
+                            ui.label(
+                                RichText::new(if details.demo {
+                                    "演示趋势，不用于实际提醒"
+                                } else {
+                                    "降水时间可能随天气变化"
+                                })
+                                .size(11.0)
+                                .color(MUTED),
+                            );
+                        });
+                    });
+                    let series = details.series(now);
+                    surface(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("降水强度 · mm/h").size(11.0).color(MUTED));
+                            if let Some(series) = &series {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}分钟粒度",
+                                                series.step_minutes
+                                            ))
+                                            .size(11.0)
+                                            .color(MUTED),
+                                        );
+                                    },
+                                );
+                            }
+                        });
+                        if let Some(series) = &series {
+                            draw_chart(ui, series);
+                        } else {
+                            let (rect, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 135.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                "暂无有效降水数据",
+                                FontId::proportional(15.0),
+                                MUTED,
+                            );
+                        }
+                    });
+                    let times = time_summary(details, now);
+                    ui.columns(2, |columns| {
+                        time_tile(&mut columns[0], "预计开始", &times.start, &times.start_note);
+                        time_tile(&mut columns[1], "预计停止", &times.stop, &times.stop_note);
+                    });
+                    let coverage = series
+                        .as_ref()
+                        .map(|series| {
+                            format!(
+                                "未来{}有数据",
+                                friendly_duration(series.minutes.ceil() as i64)
+                            )
+                        })
+                        .unwrap_or_else(|| "请刷新或检查天气服务".into());
+                    ui.label(RichText::new(coverage).size(11.0).color(MUTED));
+                });
         });
-    });
     close
 }
 
 fn draw_chart(ui: &mut egui::Ui, series: &Series) {
     let (outer, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 160.0), egui::Sense::hover());
+        ui.allocate_exact_size(vec2(ui.available_width(), 150.0), egui::Sense::hover());
     let plot = Rect::from_min_max(outer.min + vec2(38.0, 18.0), outer.max - vec2(10.0, 35.0));
     let maximum = series
         .samples
@@ -227,7 +389,7 @@ fn draw_chart(ui: &mut egui::Ui, series: &Series) {
         let y = plot.bottom() - fraction * plot.height();
         painter.line_segment(
             [pos2(plot.left(), y), pos2(plot.right(), y)],
-            Stroke::new(1.0, Color32::from_white_alpha(20)),
+            Stroke::new(1.0, LINE),
         );
         painter.text(
             pos2(plot.left() - 8.0, y),
@@ -333,6 +495,22 @@ fn draw_chart(ui: &mut egui::Ui, series: &Series) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn time_tiles_distinguish_missing_dry_active_and_incomplete_forecasts() {
+        let data = crate::card_data(Weather::Rain);
+        let mut details = Details::new(&data, None, true, 1000);
+        let times = time_summary(&details, 1000);
+        assert_eq!(times.start_note, "约1小时20分钟后");
+        assert_eq!(times.stop_note, "约1小时50分钟后");
+        details.forecast.as_mut().unwrap().values.fill(0.2);
+        let times = time_summary(&details, 1000);
+        assert_eq!(times.start, "正在降水");
+        assert_eq!(times.stop, "待确定");
+        details.forecast.as_mut().unwrap().values.fill(0.0);
+        assert_eq!(time_summary(&details, 1000).start, "暂无降水");
+        details.forecast = None;
+        assert_eq!(time_summary(&details, 1000).start, "—");
+    }
     #[test]
     fn chart_preserves_five_minute_totals_and_never_extends_missing_data() {
         let data = crate::card_data(Weather::Rain);

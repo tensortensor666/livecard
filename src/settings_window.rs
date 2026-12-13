@@ -60,19 +60,19 @@ impl SettingsWindow {
                 if std::env::args().any(|arg| arg == "--verify-precipitation-compact") {
                     LogicalSize::new(480.0, 460.0)
                 } else {
-                    LogicalSize::new(620.0, 650.0)
+                    LogicalSize::new(620.0, 600.0)
                 }
             } else if std::env::args().any(|arg| arg == "--verify-settings-compact") {
                 LogicalSize::new(680.0, 540.0)
             } else {
-                LogicalSize::new(760.0, 740.0)
+                LogicalSize::new(760.0, 680.0)
             })
             .with_min_inner_size(if detail {
                 LogicalSize::new(480.0, 460.0)
             } else {
                 LogicalSize::new(680.0, 540.0)
             })
-            .with_theme(Some(winit::window::Theme::Light))
+            .with_theme(Some(winit::window::Theme::Dark))
             .with_decorations(true)
             .with_transparent(false)
             .with_resizable(true);
@@ -139,13 +139,6 @@ impl SettingsWindow {
         surface.configure(device, &config);
         let ctx = crate::create_egui_context();
         crate::location_ui::configure_style(&ctx);
-        if detail {
-            ctx.global_style_mut(|style| {
-                style.visuals = egui::Visuals::dark();
-                style.visuals.override_text_color = Some(egui::Color32::from_rgb(235, 242, 249));
-                style.spacing.item_spacing = egui::vec2(10.0, 10.0);
-            });
-        }
         let state = State::new(
             ctx.clone(),
             egui::ViewportId::ROOT,
@@ -227,6 +220,10 @@ impl SettingsWindow {
                     longitude: 113.0,
                     place: "界面验证".into(),
                 }),
+                notifications: crate::notifications::NotificationConfig {
+                    daily: std::env::args().any(|arg| arg == "--verify-settings-daily"),
+                    ..Default::default()
+                },
                 ..Default::default()
             });
         }
@@ -313,9 +310,14 @@ impl SettingsWindow {
                 device,
                 queue,
                 &format!(
-                    "verified-precipitation-{case}{}.png",
+                    "verified-precipitation-{case}{}{}.png",
                     if std::env::args().any(|arg| arg == "--verify-precipitation-compact") {
                         "-compact"
+                    } else {
+                        ""
+                    },
+                    if std::env::args().any(|arg| arg == "--verify-precipitation-info") {
+                        "-info"
                     } else {
                         ""
                     }

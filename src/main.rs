@@ -32,6 +32,7 @@ mod weather_cache;
 mod notifications;
 mod card_ui;
 mod precipitation_ui;
+mod window_theme;
 #[cfg(windows)]
 mod single_instance;
 #[cfg(windows)]

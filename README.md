@@ -19,6 +19,7 @@
 - **系统通知**：雨雪提前提醒、恶劣天气提醒、可选每日简报，支持去重和夜间免打扰。
 - **离线缓存**：启动时展示最近成功的天气，并标明缓存时间；恢复网络后更新。
 - **单实例**：正常真实天气模式重复启动会恢复已有卡片。
+- **柔和深色界面**：设置与降水详情统一使用青灰渐变、浅蓝强调和紧凑分组。
 
 ## 构建与运行
 
@@ -175,6 +176,8 @@ GitHub Actions 会在 `main` 的推送和拉取请求中执行 Windows 构建与
 
 窗口支持调整大小，关闭或按 Esc 只关闭详情，天气卡片继续运行。此版本提供趋势图，尚未接入雷达地图。
 
+详情采用沉浸式深色布局：降水结论只显示一次，预计开始与停止时间并排展示；来源、更新时间与有效覆盖范围直接可见，单位换算等内容可展开「数据说明」。设置窗口使用相同的配色、字体和控件，通知以分组行展示，保存状态固定在底部。深色层次由应用绘制，使用普通系统窗口。
+
 ## 本地配置
 
 | 文件 | 用途 |
@@ -231,10 +234,12 @@ cargo test --release --locked
 | `--verify-settings` | 检查设置窗口，保存天气、位置、更新和通知四个页面的截图 |
 | `--verify-settings --verify-settings-compact` | 检查较小的设置窗口，保存带 `-compact` 后缀的截图 |
 | `--verify-settings --verify-settings-states` | 使用测试配置检查通知修改状态、测试成功和失败反馈；不发送通知、不保存配置 |
+| `--verify-settings --verify-settings-states --verify-settings-daily` | 检查每日简报开启时的时间控件与保存状态 |
 | `--verify-precipitation` | 使用演示数据检查独立降水详情窗口并保存截图，无网络请求 |
 | `--verify-precipitation --detail-case=five-minute` | 检查和风五分钟累计降水单位转换及曲线 |
 | `--verify-precipitation --detail-case=snow` | 检查降雪提醒；也支持 `dry`、`missing`、`expired` 场景 |
 | `--verify-precipitation --verify-precipitation-compact` | 检查降水详情的最小窗口，保存带 `-compact` 后缀的截图 |
+| `--verify-precipitation --detail-case=five-minute --verify-precipitation-info` | 检查展开数据说明时的单位换算说明 |
 | `--precipitation` | 启动时打开降水详情，使用当前天气数据 |
 | `--verify-desktop` | 检查桌面挂载、窗口样式、移动和位置保存 |
 | `--verify-desktop-screen --verify-rounding` | 对照屏幕像素与 GPU 输出；运行前需回到桌面 |
@@ -273,6 +278,7 @@ Get-Content output.log, error.log
 | `src/main.rs` | 应用主循环、GPU 渲染、天气场景和托盘交互 |
 | `src/card_ui.rs` | 天气卡片排版、降水提醒和状态展示 |
 | `src/precipitation_ui.rs` | 降水详情、时间与趋势图、原始粒度和单位转换 |
+| `src/window_theme.rs` | 设置与详情共用的深色渐变、字体、控件与图标 |
 | `src/weather_data.rs` | 配置读写、网络定位、彩云天气与降水提醒 |
 | `src/qweather.rs` | 和风天气认证、请求、预报解析与归因 |
 | `src/location_ui.rs` | 天气服务、位置管理和更新设置界面 |
