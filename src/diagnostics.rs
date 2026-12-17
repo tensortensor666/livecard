@@ -1,15 +1,18 @@
-use std::{fs::File, io::Write};
+use std::{fs::File, io::Write, sync::OnceLock};
 
-pub(crate) fn initialize() -> Result<File, String> {
+static LOG_FILE: OnceLock<File> = OnceLock::new();
+
+pub(crate) fn initialize() -> Result<(), String> {
+    if LOG_FILE.get().is_some() {
+        return Ok(());
+    }
     let path = crate::weather_data::settings_path().with_file_name("livecard.log");
     std::fs::create_dir_all(path.parent().ok_or("日志路径无效")?).map_err(|e| e.to_string())?;
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
         let previous = path.with_extension("previous.log");
-        // 只轮换固定的本应用日志文件。
-        if previous.exists() {
-            std::fs::remove_file(&previous).map_err(|e| e.to_string())?;
-        }
-        std::fs::rename(&path, previous).map_err(|e| e.to_string())?;
+        // 只轮换固定的本应用日志文件；若文件被其他进程短暂占用则跳过本次轮换，避免阻断启动。
+        let _ = std::fs::remove_file(&previous);
+        let _ = std::fs::rename(&path, previous);
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -31,14 +34,16 @@ pub(crate) fn initialize() -> Result<File, String> {
             return Err(std::io::Error::last_os_error().to_string());
         }
     }
-    Ok(file)
+    // 保持句柄在进程生命周期内有效，避免退出时后台线程或 panic hook 写入已关闭的 STD_ERROR_HANDLE。
+    let _ = LOG_FILE.set(file);
+    Ok(())
 }
 
 pub(crate) fn fatal(message: &str) {
     eprintln!("[fatal] {message}");
     #[cfg(windows)]
     {
-        let title: Vec<u16> = "天气卡片 · 启动失败"
+        let title: Vec<u16> = "LiveCard · 启动失败"
             .encode_utf16()
             .chain(Some(0))
             .collect();

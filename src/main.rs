@@ -33,6 +33,21 @@ mod notifications;
 mod card_ui;
 mod precipitation_ui;
 mod window_theme;
+mod theme_palette;
+mod window_brand;
+mod business;
+mod business_ui;
+mod ui_feedback;
+mod countdown;
+mod countdown_ui;
+mod timer;
+mod timer_ui;
+mod cards;
+mod calendar;
+mod calendar_ui;
+mod extra_cards_ui;
+#[cfg(windows)]
+mod business_window;
 #[cfg(windows)]
 mod single_instance;
 #[cfg(windows)]
@@ -185,18 +200,12 @@ const DEMO: [Weather; 8] = [
     Weather::Haze,
 ];
 
-fn weather_tray_icon(weather: Weather) -> Option<tray_icon::Icon> {
-    let bytes: &[u8] = match weather {
-        Weather::Sunny => icon!("sunny.png"),
-        Weather::Cloudy => icon!("mostlycloudy.png"),
-        Weather::Dull => icon!("cloudy.png"),
-        Weather::Rain => icon!("lightrain.png"),
-        Weather::Thunder => icon!("thunderstorms.png"),
-        Weather::Snow => icon!("snow.png"),
-        Weather::Fog => icon!("fog.png"),
-        Weather::Haze => icon!("haze.png"),
-    };
-    load_rgba(bytes).and_then(|(rgba, w, h)| tray_icon::Icon::from_rgba(rgba, w, h).ok())
+fn brand_tray_icon() -> Option<tray_icon::Icon> {
+    static CACHE: std::sync::OnceLock<Option<(Vec<u8>, u32, u32)>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| load_rgba(include_bytes!("../assets/app.png")))
+        .as_ref()
+        .and_then(|(rgba, w, h)| tray_icon::Icon::from_rgba(rgba.clone(), *w, *h).ok())
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -342,19 +351,23 @@ fn vs(
 
 @fragment
 fn fs(i: Out) -> @location(0) vec4f {
-  // 与 APK 的 base_blur.frag 一致：两轮 9 点模糊，步长 0.01 / 0.02。
-  let s1 = 0.01;
-  let s2 = 0.02;
-  var b = textureSample(tex, smp, i.uv) * 0.2520;
-  b += textureSample(tex, smp, i.uv + vec2f( s1,  s1)) * 0.1530;
-  b += textureSample(tex, smp, i.uv + vec2f(-s1,  s1)) * 0.1530;
-  b += textureSample(tex, smp, i.uv + vec2f( s1, -s1)) * 0.1530;
-  b += textureSample(tex, smp, i.uv + vec2f(-s1, -s1)) * 0.1530;
-  b += textureSample(tex, smp, i.uv + vec2f( s2,  s2)) * 0.0340;
-  b += textureSample(tex, smp, i.uv + vec2f(-s2,  s2)) * 0.0340;
-  b += textureSample(tex, smp, i.uv + vec2f( s2, -s2)) * 0.0340;
-  b += textureSample(tex, smp, i.uv + vec2f(-s2, -s2)) * 0.0340;
-  let c = mix(textureSample(tex, smp, i.uv), b, i.blur);
+  let center = textureSample(tex, smp, i.uv);
+  var c = center;
+  if (i.blur > 0.001) {
+    // 与 APK 的 base_blur.frag 一致：仅对开启模糊的霾层执行 9 点采样，其余精灵仅 1 次采样。
+    let s1 = 0.01;
+    let s2 = 0.02;
+    var b = center * 0.2520;
+    b += textureSample(tex, smp, i.uv + vec2f( s1,  s1)) * 0.1530;
+    b += textureSample(tex, smp, i.uv + vec2f(-s1,  s1)) * 0.1530;
+    b += textureSample(tex, smp, i.uv + vec2f( s1, -s1)) * 0.1530;
+    b += textureSample(tex, smp, i.uv + vec2f(-s1, -s1)) * 0.1530;
+    b += textureSample(tex, smp, i.uv + vec2f( s2,  s2)) * 0.0340;
+    b += textureSample(tex, smp, i.uv + vec2f(-s2,  s2)) * 0.0340;
+    b += textureSample(tex, smp, i.uv + vec2f( s2, -s2)) * 0.0340;
+    b += textureSample(tex, smp, i.uv + vec2f(-s2, -s2)) * 0.0340;
+    c = mix(center, b, i.blur);
+  }
   let a = c.a * i.color.a;
   return vec4f(c.rgb * i.color.rgb * a, a);
 }
@@ -421,6 +434,7 @@ struct Layer {
 }
 
 struct QueueSprite {
+    layer: usize,
     x: f32,
     y: f32,
     w: f32,
@@ -442,10 +456,11 @@ impl Queue {
         let mut x = start_x - spacing;
         loop {
             x += spacing;
-            for l in layers {
+            for (layer, l) in layers.iter().enumerate() {
                 if let Some(t) = textures.get(l.tex) {
                     let h = l.width * t.h as f32 / t.w as f32;
                     sprites.push(QueueSprite {
+                        layer,
                         x,
                         y: l.y * HEIGHT as f32,
                         w: l.width,
@@ -468,12 +483,22 @@ impl Queue {
         for s in &mut self.sprites {
             s.x -= s.speed * DP * dt;
         }
-        let neg = self.sprites.iter().filter(|s| s.x < 0.0).count();
-        if neg >= 2 {
-            let last_x = self.sprites.last().map(|s| s.x).unwrap_or(0.0);
-            let mut first = self.sprites.remove(0);
-            first.x = last_x + self.spacing;
-            self.sprites.push(first);
+        // 按图层独立回绕，避免多层不同速度或同列 3 层互相拉宽产生断层。
+        let len = self.sprites.len();
+        for i in 0..len {
+            let layer = self.sprites[i].layer;
+            let right_edge = self.sprites[i].x + self.sprites[i].w * 0.5;
+            if right_edge < -self.spacing * 0.5 {
+                let max_x = self
+                    .sprites
+                    .iter()
+                    .filter(|other| other.layer == layer)
+                    .map(|other| other.x)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                if max_x.is_finite() {
+                    self.sprites[i].x = max_x + self.spacing;
+                }
+            }
         }
     }
 
@@ -601,7 +626,7 @@ impl ParticleSystem {
                 alpha: 0.85,
                 tex: names[idx.min(names.len() - 1)],
                 tall: false,
-                sway: r() * 6.28,
+                sway: r() * std::f32::consts::TAU,
             }
         }
     }
@@ -832,6 +857,7 @@ struct Gpu {
     clip_bind: wgpu::BindGroup,
     composed_size: PhysicalSize<u32>,
     textures: HashMap<&'static str, Tex>,
+    sprite_buf: std::cell::RefCell<(wgpu::Buffer, usize)>,
     egui: EguiRenderer,
 }
 
@@ -1095,6 +1121,13 @@ impl Gpu {
         }).create_view(&Default::default());
         let clip_bind = mk_comp(&composed, &composed);
 
+        let initial_cap = 1024usize;
+        let sprite_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sprites-reusable"),
+            size: (initial_cap * std::mem::size_of::<SpriteInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let egui = EguiRenderer::new(&device, surface_format, RendererOptions::default());
         let mut gpu = Self {
             device,
@@ -1115,9 +1148,10 @@ impl Gpu {
             clip_bind,
             composed_size: size,
             textures: HashMap::new(),
+            sprite_buf: std::cell::RefCell::new((sprite_buf, initial_cap)),
             egui,
         };
-        gpu.load_textures();
+        gpu.load_base_textures();
         gpu
     }
 
@@ -1194,9 +1228,14 @@ impl Gpu {
         self.textures.insert(key, Tex { bind, w: 1, h: 64 });
     }
 
-    fn load_textures(&mut self) {
-        // APK 的真实背景：WeatherManager.Weather 的 topColor → bottomColor 渐变。
-        // add_weather_background_* 只是叠在渐变上的 additive layer，不是底色。
+    fn put_tex_lazy(&mut self, key: &'static str, bytes: &[u8]) {
+        if !self.textures.contains_key(key) {
+            self.put_tex(key, bytes);
+        }
+    }
+
+    fn load_base_textures(&mut self) {
+        // 启动阶段仅加载 1x64 渐变与小天气图标，大型场景贴图按需懒加载，显著提速并降低显存。
         self.put_gradient("bg_sunny", [42, 122, 196], [71, 149, 219]);
         self.put_gradient("bg_mostly_cloudy", [43, 107, 180], [72, 135, 204]);
         self.put_gradient("bg_cloudy", [97, 114, 133], [97, 114, 133]);
@@ -1209,34 +1248,6 @@ impl Gpu {
         self.put_gradient("bg_fog", [116, 123, 133], [96, 134, 175]);
         self.put_gradient("bg_haze", [128, 128, 125], [99, 102, 114]);
 
-        self.put_tex("add_sunny", hw!("add_weather_background_sunny_day.webp"));
-        self.put_tex("add_mostly_cloudy", hw!("add_weather_background_mostly_cloudy_day.png"));
-        self.put_tex("add_cloudy", hw!("add_weather_background_cloudy_day.png"));
-        self.put_tex("add_rain", hw!("add_weather_background_rain_day.png"));
-        self.put_tex("add_snow", hw!("add_weather_background_snow_day.png"));
-        self.put_tex("add_fog", hw!("add_weather_background_fog_day.png"));
-        self.put_tex("add_haze", hw!("add_weather_background_haze_day.png"));
-
-        self.put_tex("cloud_one", hw!("weather_anim_v2_cloud_one.png"));
-        self.put_tex("cloud_two", hw!("weather_anim_v2_cloud_two.png"));
-        self.put_tex("cloud_three", hw!("weather_anim_v2_cloud_three.png"));
-        self.put_tex("fog_one", hw!("weather_anim_v2_fog_one.png"));
-        self.put_tex("fog_two", hw!("weather_anim_v2_fog_two.png"));
-        self.put_tex("fog_three", hw!("weather_anim_v2_fog_three.png"));
-        self.put_tex("sun_ray", hw!("weather_anim_v2_sun_ray.png"));
-        self.put_tex("sun_flare", hw!("weather_anim_v2_sun_flare.png"));
-        self.put_tex("rain_a1", hw!("weather_anim_v2_rain_a1.png"));
-        self.put_tex("rain_a2", hw!("weather_anim_v2_rain_a2.png"));
-        self.put_tex("snow_0", hw!("weather_anim_v2_snow_blur_0.png"));
-        self.put_tex("snow_2", hw!("weather_anim_v2_snow_blur_2.png"));
-        self.put_tex("snow_3", hw!("weather_anim_v2_snow_blur_3.png"));
-        self.put_tex("snow_4", hw!("weather_anim_v2_snow_blur_4.png"));
-        self.put_tex("snow_5", hw!("weather_anim_v2_snow_blur_5.png"));
-        self.put_tex("snow_6", hw!("weather_anim_v2_snow_blur_6.png"));
-        self.put_tex("snow_7", hw!("weather_anim_v2_snow_blur_7.png"));
-        self.put_tex("snow_8", hw!("weather_anim_v2_snow_blur_8.png"));
-        self.put_tex("snow_9", hw!("weather_anim_v2_snow_blur_9.png"));
-
         self.put_tex("ic_sunny", icon!("sunny.png"));
         self.put_tex("ic_mostlycloudy", icon!("mostlycloudy.png"));
         self.put_tex("ic_cloudy", icon!("cloudy.png"));
@@ -1246,7 +1257,6 @@ impl Gpu {
         self.put_tex("ic_fog", icon!("fog.png"));
         self.put_tex("ic_haze", icon!("haze.png"));
 
-        // 雨底部遮罩：透明 → 深蓝的渐变
         let mut data = Vec::with_capacity(4 * 64);
         for y in 0..64 {
             let t = y as f32 / 63.0;
@@ -1278,6 +1288,83 @@ impl Gpu {
             ],
         });
         self.textures.insert("bottom_fade", Tex { bind, w: 1, h: 64 });
+    }
+
+    fn ensure_scene_textures(&mut self, kind: SceneKind) {
+        match kind {
+            SceneKind::Sunny => {
+                self.put_tex_lazy("add_sunny", hw!("add_weather_background_sunny_day.webp"));
+                self.put_tex_lazy("sun_ray", hw!("weather_anim_v2_sun_ray.png"));
+                self.put_tex_lazy("sun_flare", hw!("weather_anim_v2_sun_flare.png"));
+            }
+            SceneKind::Cloudy => {
+                self.put_tex_lazy("add_mostly_cloudy", hw!("add_weather_background_mostly_cloudy_day.png"));
+                self.put_tex_lazy("cloud_one", hw!("weather_anim_v2_cloud_one.png"));
+                self.put_tex_lazy("cloud_two", hw!("weather_anim_v2_cloud_two.png"));
+                self.put_tex_lazy("cloud_three", hw!("weather_anim_v2_cloud_three.png"));
+            }
+            SceneKind::Dull => {
+                self.put_tex_lazy("add_cloudy", hw!("add_weather_background_cloudy_day.png"));
+                self.put_tex_lazy("cloud_one", hw!("weather_anim_v2_cloud_one.png"));
+                self.put_tex_lazy("cloud_two", hw!("weather_anim_v2_cloud_two.png"));
+            }
+            SceneKind::Rain => {
+                self.put_tex_lazy("add_rain", hw!("add_weather_background_rain_day.png"));
+                self.put_tex_lazy("cloud_one", hw!("weather_anim_v2_cloud_one.png"));
+                self.put_tex_lazy("rain_a1", hw!("weather_anim_v2_rain_a1.png"));
+                self.put_tex_lazy("rain_a2", hw!("weather_anim_v2_rain_a2.png"));
+            }
+            SceneKind::Thunder => {
+                self.put_tex_lazy("add_rain", hw!("add_weather_background_rain_day.png"));
+                self.put_tex_lazy("cloud_one", hw!("weather_anim_v2_cloud_one.png"));
+                self.put_tex_lazy("cloud_two", hw!("weather_anim_v2_cloud_two.png"));
+                self.put_tex_lazy("rain_a1", hw!("weather_anim_v2_rain_a1.png"));
+                self.put_tex_lazy("rain_a2", hw!("weather_anim_v2_rain_a2.png"));
+            }
+            SceneKind::Snow => {
+                self.put_tex_lazy("add_snow", hw!("add_weather_background_snow_day.png"));
+                self.put_tex_lazy("snow_0", hw!("weather_anim_v2_snow_blur_0.png"));
+                self.put_tex_lazy("snow_2", hw!("weather_anim_v2_snow_blur_2.png"));
+                self.put_tex_lazy("snow_3", hw!("weather_anim_v2_snow_blur_3.png"));
+                self.put_tex_lazy("snow_4", hw!("weather_anim_v2_snow_blur_4.png"));
+                self.put_tex_lazy("snow_5", hw!("weather_anim_v2_snow_blur_5.png"));
+                self.put_tex_lazy("snow_6", hw!("weather_anim_v2_snow_blur_6.png"));
+                self.put_tex_lazy("snow_7", hw!("weather_anim_v2_snow_blur_7.png"));
+                self.put_tex_lazy("snow_8", hw!("weather_anim_v2_snow_blur_8.png"));
+                self.put_tex_lazy("snow_9", hw!("weather_anim_v2_snow_blur_9.png"));
+            }
+            SceneKind::Fog => {
+                self.put_tex_lazy("add_fog", hw!("add_weather_background_fog_day.png"));
+                self.put_tex_lazy("fog_one", hw!("weather_anim_v2_fog_one.png"));
+                self.put_tex_lazy("fog_two", hw!("weather_anim_v2_fog_two.png"));
+                self.put_tex_lazy("fog_three", hw!("weather_anim_v2_fog_three.png"));
+            }
+            SceneKind::Haze => {
+                self.put_tex_lazy("add_haze", hw!("add_weather_background_haze_day.png"));
+                self.put_tex_lazy("fog_one", hw!("weather_anim_v2_fog_one.png"));
+                self.put_tex_lazy("fog_two", hw!("weather_anim_v2_fog_two.png"));
+                self.put_tex_lazy("fog_three", hw!("weather_anim_v2_fog_three.png"));
+            }
+        }
+    }
+
+    fn layer_priority(key: &str) -> u8 {
+        match key {
+            k if k.starts_with("bg_") => 0,
+            k if k.starts_with("add_") => 1,
+            "sun_ray" => 2,
+            "sun_flare" => 3,
+            "cloud_one" | "fog_one" => 4,
+            "cloud_two" | "fog_two" => 5,
+            "cloud_three" | "fog_three" => 6,
+            k if k.starts_with("rain_") || k.starts_with("snow_") => 7,
+            "bottom_fade" => 8,
+            "lightning_0_sky" => 9,
+            "lightning_1_glow" => 10,
+            "lightning_2_core" => 11,
+            k if k.starts_with("ic_") => 12,
+            _ => 7,
+        }
     }
 
     fn render_scene(&self, scene: &Scene, view: &wgpu::TextureView, weather: Weather, data: &CardData) {
@@ -1327,17 +1414,48 @@ impl Gpu {
             }));
         }
 
-        // 按纹理分组，减少 bind / draw 次数。
+        // 按纹理分组并按显式图层优先级排序，复用单一 GPU 实例缓冲避免每帧建毁缓冲。
         let mut groups: HashMap<&'static str, Vec<SpriteInstance>> = HashMap::new();
         for (k, v) in items {
             groups.entry(k).or_default().push(v);
         }
         let mut order: Vec<&'static str> = groups.keys().copied().collect();
-        // 闪电覆盖天空，天气图标最后画，避免亮光遮挡预报。
-        order.sort_by_key(|k| (if k.starts_with("ic_") { 2 } else if k.starts_with("lightning_") { 1 } else { 0 }, *k));
+        order.sort_by_key(|k| (Self::layer_priority(k), *k));
+
+        let mut packed: Vec<SpriteInstance> = Vec::new();
+        let mut draws: Vec<(&'static str, std::ops::Range<u32>)> = Vec::new();
+        for k in order {
+            if !self.textures.contains_key(k) {
+                continue;
+            }
+            if let Some(g) = groups.get(k) {
+                let start = packed.len() as u32;
+                packed.extend_from_slice(g);
+                let end = packed.len() as u32;
+                draws.push((k, start..end));
+            }
+        }
+        if packed.is_empty() {
+            return;
+        }
+        {
+            let mut slot = self.sprite_buf.borrow_mut();
+            if packed.len() > slot.1 {
+                let new_cap = packed.len().next_power_of_two();
+                slot.0 = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sprites-reusable"),
+                    size: (new_cap * std::mem::size_of::<SpriteInstance>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                slot.1 = new_cap;
+            }
+            self.queue.write_buffer(&slot.0, 0, bytemuck::cast_slice(&packed));
+        }
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
         {
+            let slot = self.sprite_buf.borrow();
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1354,34 +1472,12 @@ impl Gpu {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            // 背景必须最先画，且是不透明的。
-            let bg = scene.background();
-            if let Some(g) = groups.get(bg) {
-                pass.set_pipeline(&self.sprite_pipeline);
-                pass.set_bind_group(1, &self.uniform_bind, &[]);
-                pass.set_bind_group(0, &self.textures[bg].bind, &[]);
-                let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("sprites"),
-                    contents: bytemuck::cast_slice(g),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..6, 0..g.len() as u32);
-            }
-            for k in order {
-                if k == scene.background() { continue; }
-                let Some(g) = groups.get(k) else { continue };
-                let Some(tex) = self.textures.get(k) else { continue };
-                pass.set_pipeline(&self.sprite_pipeline);
-                pass.set_bind_group(1, &self.uniform_bind, &[]);
-                pass.set_bind_group(0, &tex.bind, &[]);
-                let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("sprites"),
-                    contents: bytemuck::cast_slice(g),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..6, 0..g.len() as u32);
+            pass.set_pipeline(&self.sprite_pipeline);
+            pass.set_bind_group(1, &self.uniform_bind, &[]);
+            pass.set_vertex_buffer(0, slot.0.slice(..));
+            for (k, range) in draws {
+                pass.set_bind_group(0, &self.textures[k].bind, &[]);
+                pass.draw(0..6, range);
             }
         }
         self.queue.submit(std::iter::once(enc.finish()));
@@ -1442,12 +1538,15 @@ impl Gpu {
         self.queue.submit(std::iter::once(enc.finish()));
     }
 
-    fn read_texture(&self, texture: &wgpu::Texture) -> Vec<u8> {
+    pub(crate) fn read_texture_raw(&self, texture: &wgpu::Texture) -> Result<Vec<u8>, String> {
         let size = texture.size();
+        if size.width == 0 || size.height == 0 {
+            return Err("纹理尺寸为零".into());
+        }
         let row_bytes = size.width * 4;
         let padded_row = row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("verify-corner-pixels"),
+            label: Some("readback-pixels"),
             size: (padded_row * size.height) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
@@ -1458,30 +1557,44 @@ impl Gpu {
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(size.height) },
-            }, size,
+            },
+            size,
         );
         self.queue.submit([encoder.finish()]);
         let (sender, receiver) = std::sync::mpsc::channel();
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| { let _ = sender.send(result); });
-        self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(std::time::Duration::from_secs(5)),
-        }).expect("等待圆角验证 GPU 回读");
-        receiver.recv_timeout(std::time::Duration::from_secs(5)).expect("映射回调").expect("映射结果");
-        let mapped = buffer.slice(..).get_mapped_range().expect("读取圆角像素");
-        let mut rgba = Vec::with_capacity((row_bytes * size.height) as usize);
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(5)),
+            })
+            .map_err(|e| format!("GPU 回读轮询失败：{e:?}"))?;
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| format!("GPU 映射回调超时：{e}"))?
+            .map_err(|e| format!("GPU 映射失败：{e:?}"))?;
+        let mapped = buffer
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|e| format!("读取映射内存失败：{e:?}"))?;
+        let mut pixels = Vec::with_capacity((row_bytes * size.height) as usize);
         for row in mapped.chunks_exact(padded_row as usize) {
-            rgba.extend_from_slice(&row[..row_bytes as usize]);
+            pixels.extend_from_slice(&row[..row_bytes as usize]);
         }
+        Ok(pixels)
+    }
+
+    fn read_texture(&self, texture: &wgpu::Texture) -> Result<Vec<u8>, String> {
+        let mut rgba = self.read_texture_raw(texture)?;
         if matches!(texture.format(), wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
             for pixel in rgba.chunks_exact_mut(4) { pixel.swap(0, 2); }
         }
-        rgba
+        Ok(rgba)
     }
 
     fn verify_rounding(&self, texture: &wgpu::Texture) {
         let size = texture.size();
-        let rgba = self.read_texture(texture);
+        let rgba = self.read_texture(texture).expect("读取圆角验证帧");
         for (x, y) in [(0, 0), (size.width - 1, 0), (0, size.height - 1), (size.width - 1, size.height - 1)] {
             let index = ((y * size.width + x) * 4) as usize;
             assert_eq!(&rgba[index..index + 4], &[0, 0, 0, 0], "圆角透明像素有残留颜色");
@@ -1500,7 +1613,7 @@ impl Gpu {
 // egui UI（对应 Android View 层）
 // ---------------------------------------------------------------------------
 
-fn ui(ctx: &egui::Context, weather: Weather, data: &CardData) -> bool {
+fn ui(ctx: &egui::Context, weather: Weather, data: &CardData) -> card_ui::CardAction {
     card_ui::show(ctx, weather, data)
 }
 
@@ -1511,60 +1624,102 @@ fn ui(ctx: &egui::Context, weather: Weather, data: &CardData) -> bool {
 enum AppEvent {
     Show,
     OpenPrecipitation,
+    RetryWeather,
     Menu(MenuEvent),
     Tray(TrayIconEvent),
     VerifyVisibility(bool),
     VerificationDone,
     VerifyScene { weather: Weather, demo: bool },
     ScenesVerificationDone,
-    WeatherResult { request_id: u64, result: Result<weather_data::Snapshot, String> },
+    WeatherResult { request_id: u64, result: Result<Box<weather_data::Snapshot>, String> },
     LocationResult { request_id: u64, result: Result<weather_data::Location, String> },
     SettingsAction(location_ui::Action),
+}
+
+fn shared_fonts() -> FontDefinitions {
+    static FONTS: std::sync::OnceLock<FontDefinitions> = std::sync::OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            // 全进程只读一次系统 CJK 字体，通过 FontDefinitions 内部的 Arc<FontData> 共享给所有窗口与卡片。
+            let mut fonts = FontDefinitions::default();
+            if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/msyh.ttc")
+                .or_else(|_| std::fs::read("C:/Windows/Fonts/Deng.ttf"))
+            {
+                fonts.font_data.insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
+                fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "cjk".into());
+                fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "cjk".into());
+            }
+            let fallback = fonts.families[&FontFamily::Proportional].clone();
+            fonts.families.insert(FontFamily::Name("cjkbold".into()), fallback);
+            if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/msyhbd.ttc")
+                .or_else(|_| std::fs::read("C:/Windows/Fonts/Dengb.ttf"))
+            {
+                fonts.font_data.insert("cjkbold".into(), Arc::new(FontData::from_owned(bytes)));
+                fonts.families.entry(FontFamily::Name("cjkbold".into())).or_default().insert(0, "cjkbold".into());
+            }
+            fonts
+        })
+        .clone()
 }
 
 fn create_egui_context() -> egui::Context {
     let egui_ctx = egui::Context::default();
     egui_ctx.set_theme(egui::ThemePreference::Dark);
     egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    let mut fonts = FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/msyh.ttc")
-        .or_else(|_| std::fs::read("C:/Windows/Fonts/Deng.ttf")) {
-        fonts.font_data.insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
-        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "cjk".into());
-        fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "cjk".into());
-    }
-    // 命名字体族始终存在；系统缺少粗体文件时也可以安全回退。
-    let fallback = fonts.families[&FontFamily::Proportional].clone();
-    fonts.families.insert(FontFamily::Name("cjkbold".into()), fallback);
-    if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/msyhbd.ttc")
-        .or_else(|_| std::fs::read("C:/Windows/Fonts/Dengb.ttf")) {
-        fonts.font_data.insert("cjkbold".into(), Arc::new(FontData::from_owned(bytes)));
-        fonts.families.entry(FontFamily::Name("cjkbold".into())).or_default().insert(0, "cjkbold".into());
-    }
-    egui_ctx.set_fonts(fonts);
+    egui_ctx.set_fonts(shared_fonts());
     egui_ctx
 }
 
+struct AppOptions {
+    demo: bool,
+    weather: Weather,
+    no_egui: bool,
+    inspect_window: bool,
+    verify_desktop: bool,
+    verify_tray: bool,
+    verify_rounding: bool,
+    verify_scenes: bool,
+    verify_thunder: bool,
+    real_mode: bool,
+    verify_real: bool,
+    open_settings: bool,
+    verify_cards: bool,
+    verify_manager: bool,
+    verify_countdowns: bool,
+    verify_settings: bool,
+    verify_precipitation: bool,
+    open_precipitation: bool,
+}
+
 struct App {
+    business: business::Store,
+    manager: business_ui::Manager,
+    // 窗口与渲染目标声明在 gpu/instance 之前，保证 Drop 时先释放 Surface/Renderer 再释放 Device/Instance。
+    manager_window: Option<settings_window::SettingsWindow>,
+    settings_window: Option<settings_window::SettingsWindow>,
+    precipitation_window: Option<settings_window::SettingsWindow>,
+    #[cfg(windows)]
+    card_windows: HashMap<&'static str, business_window::CardWindow>,
     window: Option<Arc<Window>>,
+    surface: Option<wgpu::Surface<'static>>,
+    config: Option<wgpu::SurfaceConfiguration>,
+    desktop_output: Option<wgpu::Texture>,
+    gpu: Option<Gpu>,
+    adapter: Option<wgpu::Adapter>,
+    instance: Option<wgpu::Instance>,
+    center_item: Option<MenuItem>,
+    card_items: Vec<(&'static str, CheckMenuItem)>,
+    business_applied: u64,
     #[cfg(windows)]
     desktop: Option<desktop::DesktopHost>,
     #[cfg(windows)]
     desktop_bitmap: Option<desktop::LayeredBitmap>,
-    desktop_output: Option<wgpu::Texture>,
     #[cfg(windows)]
     next_desktop_check: std::time::Instant,
     #[cfg(windows)]
     pending_position: Option<(PhysicalPosition<i32>, std::time::Instant)>,
     #[cfg(windows)]
     desktop_verification: Option<(PhysicalPosition<i32>, PhysicalPosition<i32>, std::time::Instant)>,
-    surface: Option<wgpu::Surface<'static>>,
-    config: Option<wgpu::SurfaceConfiguration>,
-    gpu: Option<Gpu>,
-    instance: Option<wgpu::Instance>,
-    adapter: Option<wgpu::Adapter>,
-    settings_window: Option<settings_window::SettingsWindow>,
-    precipitation_window: Option<settings_window::SettingsWindow>,
     egui_ctx: egui::Context,
     egui_state: Option<EguiWinitState>,
     scene: Option<Scene>,
@@ -1603,6 +1758,13 @@ struct App {
     notifications: notifications::Engine,
     next_notification_check: std::time::Instant,
     verify_real: bool,
+    verify_cards: bool,
+    verify_manager: bool,
+    verify_countdowns: bool,
+    verify_settings: bool,
+    verify_precipitation: bool,
+    open_precipitation_on_start: bool,
+    fatal_exit: bool,
     visible: bool,
     no_egui: bool,
     inspect_window: bool,
@@ -1624,43 +1786,127 @@ struct App {
 }
 
 impl App {
-    fn new(demo: bool, mut weather: Weather, no_egui: bool, inspect_window: bool, verify_desktop: bool,
-        verify_tray: bool, verify_rounding: bool, verify_scenes: bool, verify_thunder: bool, real_mode: bool, verify_real: bool, open_settings: bool, proxy: winit::event_loop::EventLoopProxy<AppEvent>,
-        menu_handler: tray_icon::menu::MenuEventHandler) -> Self {
+    fn new(
+        opts: AppOptions,
+        proxy: winit::event_loop::EventLoopProxy<AppEvent>,
+        menu_handler: tray_icon::menu::MenuEventHandler,
+    ) -> Self {
+        let mut weather = opts.weather;
         let egui_ctx = create_egui_context();
         let (settings, settings_error) = weather_data::load_settings();
         let city = settings.location.as_ref().map(|l| l.place.clone()).unwrap_or("请设置位置".into());
         let mut location_dialog = location_ui::LocationDialog::default();
-        if open_settings || (real_mode && settings.location.is_none()) {
+        if opts.open_settings || (opts.real_mode && settings.location.is_none()) {
             location_dialog.show_settings(&settings);
             location_dialog.message = settings_error.unwrap_or_default();
         }
-        let cached_snapshot = if real_mode && !verify_real { weather_cache::load(&settings) } else { None };
+        let cached_snapshot = if opts.real_mode && !opts.verify_real { weather_cache::load(&settings) } else { None };
         let cached = cached_snapshot.is_some();
         let data = if let Some(snapshot) = &cached_snapshot {
             weather = snapshot.weather;
             snapshot.data.clone()
-        } else if real_mode { empty_card(city, "正在获取真实天气…") } else { card_data(weather) };
+        } else if opts.real_mode { empty_card(city, "正在获取真实天气…") } else { card_data(weather) };
+        let verify_business = opts.verify_manager || opts.verify_cards || opts.verify_countdowns;
+        let mut business = if verify_business {
+            business::Store::open(&std::env::temp_dir().join(format!("livecard-verify-{}.sqlite3", business::id()))).expect("验证数据库")
+        } else {
+            business::Store::load()
+        };
+        theme_palette::refresh_system();
+        let verification_theme = if ui_feedback::is_verify_mode() {
+            std::env::args().find_map(|arg| arg.strip_prefix("--theme=").and_then(theme_palette::Theme::from_name))
+        } else { None };
+        theme_palette::set(verification_theme.unwrap_or(business.data.preferences.theme));
+        ui_feedback::configure(&business.data.preferences);
+        if let Some(theme) = verification_theme { business.data.preferences.theme = theme; }
+        let mut manager = business_ui::Manager::default();
+        if verify_business {
+            business.mutate(|d| {
+                d.add_task("预约年度体检".into(), Some(chrono::Local::now().date_naive()), None);
+                d.add_task("读完《原子习惯》第三章".into(), None, None);
+                let task = d.add_task("整理本周购物清单".into(), None, None);
+                d.complete_task(&task);
+                let now = business::now();
+                let id = business::id();
+                d.goals.push(business::Goal { id: id.clone(), title: "旅行基金".into(), target: 800000, due: None, created: now - 86400 * 30, updated: now, attained: None, completed: None, archived: false, version: 1, deleted: false });
+                d.entries.push(business::Entry { id: business::id(), goal: id, amount: 480000, deposit: true, at: now, created: now, updated: now, note: "本月结余".into(), version: 1, deleted: false });
+                let today = chrono::Local::now().date_naive();
+                for (title, target, category, pinned, color) in [("下一次旅行", today + chrono::Duration::days(30), "生活", true, 0), ("加入公司", today - chrono::Duration::days(365), "工作", false, 1)] {
+                    d.countdowns.push(countdown::Countdown { id: business::id(), title: title.into(), target, lunar: None, holiday: None, category: category.into(), pinned, repeat: countdown::Repeat::None, end: None, time: None, include_today: false, color, created: now, updated: now, version: 1, deleted: false });
+                }
+                let lunar = countdown::LunarDate { year: 2024, month: 1, day: 1, leap: false };
+                d.countdowns.push(countdown::Countdown { id: business::id(), title: "春节".into(), target: lunar.solar().unwrap(), lunar: Some(lunar), holiday: None, category: "生活".into(), pinned: false, repeat: countdown::Repeat::Yearly, end: None, time: None, include_today: false, color: 2, created: now, updated: now, version: 1, deleted: false });
+                d.notes.push(business::Note { id: business::id(), title: "本周灵感".into(), content: "把桌面卡片按用途分列排布。".into(), pinned: true, color: 0, created: now, updated: now, version: 1, deleted: false });
+                d.habits.push(business::Habit { id: business::id(), title: "每日阅读 20 分钟".into(), color: 1, target_days: 7, archived: false, created: now, updated: now, version: 1, deleted: false });
+            });
+        }
+        if std::env::args().any(|a| a == "--manager") || opts.verify_manager {
+            manager.go(business_ui::Page::Tasks);
+            location_dialog.show_settings(&settings);
+        } else if location_dialog.open && !opts.verify_settings {
+            manager.go(business_ui::Page::Weather);
+        }
+        if std::env::args().any(|a| a == "--countdowns") || opts.verify_countdowns {
+            manager.go(business_ui::Page::Countdowns);
+            location_dialog.show_settings(&settings);
+        }
+        if std::env::args().any(|a| a == "--timer") {
+            manager.go(business_ui::Page::Timer);
+            location_dialog.show_settings(&settings);
+        }
+        if std::env::args().any(|a| a == "--calendar") {
+            manager.go(business_ui::Page::Calendar);
+            location_dialog.show_settings(&settings);
+        }
+        if opts.verify_cards {
+            if let Some(month) = std::env::args().find_map(|arg| {
+                arg.strip_prefix("--calendar-month=")
+                    .and_then(|value| chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
+            }) {
+                manager.calendar.select(month);
+            }
+            if let Some(size) = std::env::args().find_map(|arg| {
+                match arg.strip_prefix("--calendar-size=")? {
+                    "compact" => Some(cards::CardSizePreset::Compact),
+                    "standard" => Some(cards::CardSizePreset::Standard),
+                    "tall" => Some(cards::CardSizePreset::Tall),
+                    _ => None,
+                }
+            }) {
+                let mut placement = business.data.preferences.placement(cards::CARD_CALENDAR);
+                placement.size = size;
+                business.data.preferences.set_placement(cards::CARD_CALENDAR, placement);
+            }
+        }
+        let visible = business.data.preferences.card_visible(cards::CARD_WEATHER);
         Self {
+            business,
+            manager,
+            manager_window: None,
+            settings_window: None,
+            precipitation_window: None,
+            #[cfg(windows)]
+            card_windows: HashMap::new(),
             window: None,
+            surface: None,
+            config: None,
+            desktop_output: None,
+            gpu: None,
+            adapter: None,
+            instance: None,
+            center_item: None,
+            card_items: Vec::new(),
+            business_applied: u64::MAX,
             #[cfg(windows)]
             desktop: None,
             #[cfg(windows)]
             desktop_bitmap: None,
-            desktop_output: None,
             #[cfg(windows)]
             next_desktop_check: std::time::Instant::now(),
             #[cfg(windows)]
             pending_position: None,
             #[cfg(windows)]
             desktop_verification: None,
-            surface: None,
-            config: None,
-            gpu: None,
-            instance: None,
-            adapter: None,
-            settings_window: None,
-            precipitation_window: None,
             egui_ctx,
             egui_state: None,
             scene: None,
@@ -1671,7 +1917,7 @@ impl App {
             fade: 1.0,
             data,
             last_frame: std::time::Instant::now(),
-            demo,
+            demo: opts.demo,
             demo_index: DEMO.iter().position(|w| *w == weather).unwrap_or(0),
             demo_t: 0.0,
             tray: None,
@@ -1687,7 +1933,7 @@ impl App {
             location_item: None,
             settings,
             location_dialog,
-            simulating: !real_mode,
+            simulating: !opts.real_mode,
             weather_request_id: 0,
             location_request_id: 0,
             fetching: false,
@@ -1698,16 +1944,23 @@ impl App {
             last_weather_error: String::new(),
             notifications: notifications::Engine::load(),
             next_notification_check: std::time::Instant::now(),
-            verify_real,
-            visible: true,
-            no_egui,
-            inspect_window,
-            verify_desktop,
+            verify_real: opts.verify_real,
+            verify_cards: opts.verify_cards,
+            verify_manager: opts.verify_manager,
+            verify_countdowns: opts.verify_countdowns,
+            verify_settings: opts.verify_settings,
+            verify_precipitation: opts.verify_precipitation,
+            open_precipitation_on_start: opts.open_precipitation,
+            fatal_exit: false,
+            visible,
+            no_egui: opts.no_egui,
+            inspect_window: opts.inspect_window,
+            verify_desktop: opts.verify_desktop,
             verify_desktop_screen: std::env::args().any(|arg| arg == "--verify-desktop-screen"),
-            verify_tray,
-            verify_rounding,
-            verify_scenes,
-            verify_thunder,
+            verify_tray: opts.verify_tray,
+            verify_rounding: opts.verify_rounding,
+            verify_scenes: opts.verify_scenes,
+            verify_thunder: opts.verify_thunder,
             thunder_verification_stage: 0,
             thunder_baseline: Vec::new(),
             verified_scenes: 0,
@@ -1724,13 +1977,16 @@ impl App {
         if w == self.weather {
             return;
         }
-        let Some(gpu) = &self.gpu else { return };
-        self.prev_scene = Some(Scene::new(self.weather.scene(), &gpu.textures));
+        let Some(gpu) = &mut self.gpu else { return };
+        gpu.ensure_scene_textures(w.scene());
+        self.prev_scene = self.scene.take();
         self.prev_weather = self.weather;
         self.prev_data = self.data.clone();
         self.weather = w;
         self.scene = Some(Scene::new(w.scene(), &gpu.textures));
-        self.data = card_data(w);
+        if self.simulating {
+            self.data = card_data(w);
+        }
         self.fade = 0.0;
         self.refresh_tray();
     }
@@ -1744,7 +2000,7 @@ impl App {
         if let Some(item) = &self.autostart_item { item.set_checked(self.autostart_enabled); }
         if let Some(item) = &self.refresh_item { item.set_enabled(!self.fetching); }
         if let Some(tray) = &self.tray {
-            let _ = tray.set_icon(weather_tray_icon(self.weather));
+            let _ = tray.set_icon(brand_tray_icon());
             let tooltip = if self.simulating { format!("模拟天气 · {}", self.weather.label()) } else {
                 let description = self.last_real.as_ref().map(|s| s.description.as_str()).unwrap_or("");
                 format!("{} · {} {}\n{}\n{}", self.data.city, self.data.summary, temperature(self.data.temp), self.data.status, description)
@@ -1766,6 +2022,20 @@ impl App {
 
     fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
+        if !self.verify_tray
+            && !self.verify_scenes
+            && self.business.data.preferences.card_visible(cards::CARD_WEATHER) != visible
+        {
+            self.business.mutate_background(|d| {
+                d.preferences.set_card_visible(cards::CARD_WEATHER, visible);
+            });
+            self.business_applied = self.business.revision;
+        }
+        for (card_id, item) in &self.card_items {
+            if *card_id == cards::CARD_WEATHER {
+                item.set_checked(visible);
+            }
+        }
         if let Some(w) = &self.window {
             if visible {
                 w.set_visible(true);
@@ -1775,7 +2045,6 @@ impl App {
                 } else { w.set_minimized(false); w.focus_window(); }
                 #[cfg(not(windows))]
                 { w.set_minimized(false); w.focus_window(); }
-                // 隐藏期间不渲染，恢复时显式请求第一帧。
                 self.last_frame = std::time::Instant::now();
                 w.request_redraw();
             } else {
@@ -1785,6 +2054,18 @@ impl App {
     }
 
     fn open_location_settings(&mut self) {
+        if !self.verify_settings {
+            self.manager.go(business_ui::Page::Weather);
+            if !self.location_dialog.open { self.location_dialog.show_settings(&self.settings); }
+            self.location_dialog.message = self.last_weather_error.clone();
+            if let Some(w) = &self.manager_window {
+                w.window.set_minimized(false);
+                w.window.set_visible(true);
+                w.window.focus_window();
+                w.window.request_redraw();
+            }
+            return;
+        }
         if let Some(settings) = &self.settings_window {
             settings.window.set_minimized(false);
             settings.window.set_visible(true);
@@ -1800,7 +2081,7 @@ impl App {
     fn precipitation_details(&self) -> precipitation_ui::Details {
         let now = chrono::Utc::now().timestamp();
         let mut details = precipitation_ui::Details::new(&self.data, self.last_real.as_ref(), self.simulating, now);
-        if std::env::args().any(|arg| arg == "--verify-precipitation") {
+        if self.verify_precipitation {
             let case = std::env::args().find_map(|arg| arg.strip_prefix("--detail-case=").map(str::to_owned)).unwrap_or_else(|| "rain".into());
             details = precipitation_ui::Details::new(&card_data(if case == "snow" { Weather::Snow } else { Weather::Rain }), None, true, now);
             if case == "dry" { details.forecast.as_mut().unwrap().values.fill(0.0); }
@@ -1809,6 +2090,7 @@ impl App {
             if case == "five-minute" {
                 let forecast = details.forecast.as_mut().unwrap();
                 forecast.step_seconds = 300;
+                forecast.per_step_mm = true;
                 forecast.values = (0..24).map(|i| if (16..22).contains(&i) { 0.2 } else { 0.0 }).collect();
                 details.source = "和风天气".into();
             }
@@ -1837,14 +2119,24 @@ impl App {
     }
 
     fn sync_settings_window(&mut self, el: &ActiveEventLoop) {
+        if self.manager.open {
+            if self.manager_window.is_none(){
+                if !self.location_dialog.open{self.location_dialog.show_settings(&self.settings);}
+                if let (Some(instance),Some(adapter),Some(gpu))=(&self.instance,&self.adapter,&self.gpu){
+                    match settings_window::SettingsWindow::new_manager(el,instance,adapter,&gpu.device){Ok(w)=>self.manager_window=Some(w),Err(e)=>{self.manager.message=e;self.manager.open=false;}}
+                }
+            }
+            return;
+        }
+        if self.manager_window.is_some(){self.manager_window=None;self.location_dialog.open=false;}
         if !self.location_dialog.open {
             if self.settings_window.is_some() { self.close_location_settings(); }
-        } else if self.settings_window.is_none() {
-            if let (Some(instance), Some(adapter), Some(gpu)) = (&self.instance, &self.adapter, &self.gpu) {
-                match settings_window::SettingsWindow::new(el, instance, adapter, &gpu.device) {
-                    Ok(window) => self.settings_window = Some(window),
-                    Err(error) => { eprintln!("{error}"); self.data.status = error; self.location_dialog.open = false; }
-                }
+        } else if self.settings_window.is_none()
+            && let (Some(instance), Some(adapter), Some(gpu)) = (&self.instance, &self.adapter, &self.gpu)
+        {
+            match settings_window::SettingsWindow::new(el, instance, adapter, &gpu.device) {
+                Ok(window) => self.settings_window = Some(window),
+                Err(error) => { eprintln!("{error}"); self.data.status = error; self.location_dialog.open = false; }
             }
         }
     }
@@ -1907,7 +2199,6 @@ impl App {
                 if let Some(window) = &self.window { window.request_redraw(); }
                 return;
             }
-            self.last_qweather_request = Some(now);
         }
         self.weather_request_id += 1;
         let request_id = self.weather_request_id;
@@ -1922,7 +2213,7 @@ impl App {
         std::thread::spawn(move || {
             let result = (|| {
                 let location = if locate_first && settings.network_location { weather_data::locate()? } else { settings.location.clone().ok_or("尚未设置位置")? };
-                weather_data::fetch(&location, &settings)
+                weather_data::fetch(&location, &settings).map(Box::new)
             })();
             let _ = proxy.send_event(AppEvent::WeatherResult { request_id, result });
         });
@@ -1930,12 +2221,33 @@ impl App {
 
     fn handle_settings_action(&mut self, action: location_ui::Action) {
         match action {
+            location_ui::Action::SaveNotifications(config) => {
+                if let Err(e) = config.validate() {
+                    self.location_dialog.notification_feedback = Some(Err(e));
+                    if let Some(w) = &self.manager_window { w.window.request_redraw(); }
+                    return;
+                }
+                let mut settings = self.settings.clone();
+                settings.notifications = config.clone();
+                if let Err(e) = weather_data::save_notifications_settings(&settings) {
+                    self.location_dialog.notification_feedback = Some(Err(e));
+                    if let Some(w) = &self.manager_window { w.window.request_redraw(); }
+                    return;
+                }
+                self.settings = settings;
+                self.location_dialog.sync_saved_notifications(&config);
+                self.manager.inform("天气通知设置已保存".into());
+                self.next_notification_check = std::time::Instant::now();
+                if let Some(w) = &self.manager_window { w.window.request_redraw(); }
+                if let Some(w) = &self.settings_window { w.window.request_redraw(); }
+            }
             location_ui::Action::TestNotification => {
-                self.location_dialog.notification_feedback = Some(match notifications::send("LiveCard · 测试通知", "通知已连接。以后雨雪临近时会在这里提醒你，点击可显示天气卡片。", "test") {
+                self.location_dialog.notification_feedback = Some(match notifications::send("LiveCard · 测试通知", "通知已连接。以后雨雪临近时会在这里提醒你，点击可显示桌面卡片。", "test") {
                     Ok(()) => Ok("测试已提交。若未弹出，请检查 Windows 通知设置。".into()),
                     Err(error) => { eprintln!("[notifications] {error}"); Err(error) },
                 });
                 if let Some(settings) = &self.settings_window { settings.window.request_redraw(); }
+                if let Some(manager) = &self.manager_window { manager.window.request_redraw(); }
             }
             location_ui::Action::Locate => {
                 self.location_request_id += 1;
@@ -1959,34 +2271,222 @@ impl App {
                 self.last_qweather_request = None;
                 self.next_notification_check = std::time::Instant::now();
                 self.use_real_weather();
+                if self.manager.open {
+                    self.location_dialog.show_settings(&self.settings);
+                    self.manager.inform("天气设置已保存并更新".into());
+                }
             }
         }
     }
 
     fn check_notifications(&mut self) {
-        if self.simulating || self.cached || !self.settings.notifications.enabled || std::env::args().any(|arg| arg.starts_with("--verify-")) { return; }
+        if self.simulating || self.cached || !self.settings.notifications.enabled || ui_feedback::is_verify_mode() { return; }
         let Some(snapshot) = &self.last_real else { return; };
         let now = chrono::Utc::now().timestamp();
         for notice in self.notifications.candidates(&self.settings, snapshot, now) {
-            match notifications::send(&notice.title, &notice.body, &notice.kind) {
-                Ok(()) => {
-                    eprintln!("[notifications] {}", notice.title);
-                    if let Err(error) = self.notifications.delivered(&notice, now) { eprintln!("[notifications] 保存去重记录失败：{error}"); }
-                }
-                Err(error) => { eprintln!("[notifications] {error}"); }
+            eprintln!("[notifications] {}", notice.title);
+            notifications::send_async(
+                notice.title.clone(),
+                notice.body.clone(),
+                notice.kind.clone(),
+                "weather",
+                "LiveCard · 天气提醒",
+            );
+            if let Err(error) = self.notifications.delivered(&notice, now) {
+                eprintln!("[notifications] 保存去重记录失败：{error}");
             }
         }
-        if let Err(error) = self.notifications.persist() { eprintln!("[notifications] 保存通知记录失败：{error}"); }
+        if let Err(error) = self.notifications.persist_if_dirty() {
+            eprintln!("[notifications] 保存通知记录失败：{error}");
+        }
+    }
+
+    fn sync_business_windows(&mut self, el: &ActiveEventLoop, shared_host: Option<desktop::DesktopHost>) {
+        let verifying = ui_feedback::is_verify_mode();
+        if verifying && !(self.verify_manager || self.verify_cards || self.verify_countdowns) {
+            return;
+        }
+        if self.business_applied != self.business.revision {
+            let weather_visible = self.business.data.preferences.card_visible(cards::CARD_WEATHER);
+            if self.visible != weather_visible {
+                self.set_visible(weather_visible);
+            }
+            for (card_id, item) in &self.card_items {
+                item.set_checked(self.business.data.preferences.card_visible(card_id));
+            }
+            if let Some(w) = &self.manager_window {
+                w.window.request_redraw();
+            }
+            self.business_applied = self.business.revision;
+        }
+        #[cfg(windows)]
+        if self.manager.reset_weather_position {
+            self.manager.reset_weather_position = false;
+            self.reset_weather_window_position(el);
+        }
+        #[cfg(windows)]
+        {
+            if let Some(gpu) = &self.gpu {
+                for desc in cards::business_cards() {
+                    let visible = self.business.data.preferences.card_visible(desc.id);
+                    if !visible {
+                        // 隐藏卡片释放 HWND、纹理与 GDI 位图，显著降低常驻内存。
+                        if let Some(mut old) = self.card_windows.remove(desc.id) {
+                            old.flush(&mut self.business);
+                        }
+                        continue;
+                    }
+                    if !self.card_windows.contains_key(desc.id) {
+                        match business_window::CardWindow::new(
+                            el,
+                            gpu,
+                            desc.id,
+                            &self.business,
+                            self.inspect_window,
+                            shared_host.or(self.desktop),
+                        ) {
+                            Ok(w) => {
+                                self.card_windows.insert(desc.id, w);
+                            }
+                            Err(e) => {
+                                self.business.error = e;
+                            }
+                        }
+                    }
+                    if let Some(w) = self.card_windows.get_mut(desc.id) {
+                        w.sync(el, gpu, &mut self.business, shared_host);
+                        let card_animating = w.animating(&self.manager);
+                        if card_animating {
+                            self.manager.keep_alive(0.3);
+                        }
+                        let interval_ms = if card_animating {
+                            16
+                        } else if verifying {
+                            500
+                        } else {
+                            w.refresh_ms(&self.business)
+                        };
+                        if w.visible
+                            && (w.last_frame.elapsed() >= std::time::Duration::from_millis(interval_ms)
+                                || w.last_frame.elapsed() >= w.repaint_after)
+                        {
+                            w.window.request_redraw();
+                        }
+                    }
+                }
+            }
+            if self.verify_cards
+                && [cards::CARD_TODO, cards::CARD_SAVINGS, cards::CARD_COUNTDOWN, cards::CARD_TIMER, cards::CARD_CALENDAR]
+                    .into_iter()
+                    .all(|id| self.card_windows.get(id).is_some_and(|w| w.verified))
+            {
+                el.exit();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn reset_weather_window_position(&mut self, el: &ActiveEventLoop) {
+        let (work_origin, work_size) = desktop::primary_work_area()
+            .map(|(x, y, w, h)| ((x, y), (w, h)))
+            .or_else(|| {
+                el.primary_monitor()
+                    .or_else(|| el.available_monitors().next())
+                    .map(|m| ((m.position().x, m.position().y), (m.size().width, m.size().height)))
+            })
+            .unwrap_or(((0, 0), (1920, 1040)));
+        let (x, y) = cards::default_card_position(
+            cards::CARD_WEATHER,
+            (WIDGET_WIDTH, WIDGET_HEIGHT),
+            work_origin,
+            work_size,
+        );
+        let pos = PhysicalPosition::new(x, y);
+        if let Some(window) = &self.window {
+            if let Some(host) = &self.desktop {
+                host.set_position(window, pos);
+            } else {
+                window.set_outer_position(pos);
+            }
+        }
+        self.pending_position = None;
+        let _ = desktop::save_position(pos);
+    }
+
+    fn check_timer_notifications(&mut self) {
+        let now = business::now();
+        let timer = &self.business.data.timer;
+        if !timer.deadline.is_some_and(|d| d <= now) {
+            return;
+        }
+        let timer = timer.clone();
+        if !self.business.mutate_background(|d| { d.timer.finish_if_due(now); }) {
+            return;
+        }
+        self.manager.message = format!("{} 分钟倒计时结束", timer.duration / 60);
+        if ui_feedback::is_verify_mode() {
+            return;
+        }
+        if timer.notify {
+            notifications::send_async(
+                "LiveCard · 倒计时结束".into(),
+                format!("{} 分钟已到，休息一下或开始下一件事吧。", timer.duration / 60),
+                "timer".into(), "timer", "LiveCard · 倒计时",
+            );
+        }
+        ui_feedback::play(ui_feedback::SoundCue::TimerFinished, timer.sound, timer.volume);
+    }
+
+    fn check_task_notifications(&mut self) {
+        use chrono::Timelike;
+        // 待办提醒独立于天气通知总开关，但仍共同遵守安静时段设置。
+        if ui_feedback::is_verify_mode() || !self.business.data.preferences.todo_notify {
+            return;
+        }
+        let config = &self.settings.notifications;
+        let hour = chrono::Local::now().hour();
+        if config.quiet && config.quiet_start != config.quiet_end {
+            let start = config.quiet_start as u32;
+            let end = config.quiet_end as u32;
+            if if start < end { (start..end).contains(&hour) } else { hour >= start || hour < end } {
+                return;
+            }
+        }
+        let now = business::now();
+        let candidates: Vec<_> = self
+            .business
+            .reminder_candidates(now)
+            .iter()
+            .map(|t| (t.id.clone(), t.title.clone()))
+            .collect();
+        for (id, title) in candidates {
+            let tag: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect();
+            notifications::send_async(
+                "LiveCard · 待办提醒".into(),
+                title,
+                if tag.is_empty() { "todo".into() } else { tag },
+                "todo",
+                "LiveCard · 待办提醒",
+            );
+            self.business.mutate_background(|d| {
+                if let Some(t) = d.tasks.iter_mut().find(|t| t.id == id) {
+                    t.reminded = Some(now);
+                    t.updated = now;
+                    t.version += 1;
+                }
+            });
+        }
     }
 }
 
 impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if self.window.is_some() || self.fatal_exit {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("天气")
+            .with_title("LiveCard · 天气")
+            .with_window_icon(window_brand::icon())
             .with_inner_size(PhysicalSize::new(WIDGET_WIDTH, WIDGET_HEIGHT))
             .with_decorations(false)
             .with_transparent(true)
@@ -2005,7 +2505,6 @@ impl ApplicationHandler<AppEvent> for App {
         #[cfg(windows)]
         let attrs = if self.inspect_window { attrs } else {
             let Some(host) = desktop::DesktopHost::find() else {
-                // 登录时先等待 Explorer 建立桌面，避免生成临时的独立应用窗口。
                 return;
             };
             let attrs = unsafe { attrs.with_parent_window(Some(host.raw_handle())) };
@@ -2014,19 +2513,32 @@ impl ApplicationHandler<AppEvent> for App {
         };
         let window = match el.create_window(attrs) {
             Ok(window) => Arc::new(window),
-            Err(error) => { diagnostics::fatal(&format!("无法创建天气窗口：{error}")); el.exit(); return; }
+            Err(error) => {
+                self.fatal_exit = true;
+                diagnostics::fatal(&format!("无法创建天气窗口：{error}"));
+                el.exit();
+                return;
+            }
         };
         if let Some(monitor) = el.primary_monitor().or_else(|| el.available_monitors().next()) {
-            let pos = monitor.position();
-            let screen = monitor.size();
-            let position = PhysicalPosition::new(
-                pos.x + screen.width.saturating_sub(WIDGET_WIDTH + 28) as i32,
-                pos.y + 28,
+            #[cfg(windows)]
+            let (work_origin, work_size) = desktop::primary_work_area()
+                .map(|(x, y, w, h)| ((x, y), (w, h)))
+                .unwrap_or(((monitor.position().x, monitor.position().y), (monitor.size().width, monitor.size().height)));
+            #[cfg(not(windows))]
+            let (work_origin, work_size) = ((monitor.position().x, monitor.position().y), (monitor.size().width, monitor.size().height));
+            let (dx, dy) = cards::default_card_position(
+                cards::CARD_WEATHER,
+                (WIDGET_WIDTH, WIDGET_HEIGHT),
+                work_origin,
+                work_size,
             );
+            let position = PhysicalPosition::new(dx, dy);
             #[cfg(windows)]
             if let Some(host) = &self.desktop {
                 let position = desktop::saved_position()
-                    .filter(|p| host.contains(*p, WIDGET_WIDTH, WIDGET_HEIGHT)).unwrap_or(position);
+                    .filter(|p| host.contains(*p, WIDGET_WIDTH, WIDGET_HEIGHT))
+                    .unwrap_or(position);
                 host.set_position(&window, position);
             } else { window.set_outer_position(position); }
             #[cfg(not(windows))]
@@ -2036,19 +2548,36 @@ impl ApplicationHandler<AppEvent> for App {
             (WIDGET_WIDTH as f32 / WIDTH as f32) / window.scale_factor() as f32
         );
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        // Windows 优先使用原生 DX12 + 低功耗集显，避开部分旧版 Intel Vulkan 驱动 (igvk64.dll) 的崩溃问题并避免唤醒独显。
+        let backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::PRIMARY };
+        let mut instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
         let desktop_mode = cfg!(windows) && !self.inspect_window;
-        let surface = if desktop_mode { None } else { Some(instance.create_surface(window.clone()).expect("surface")) };
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+        let mut surface = if desktop_mode { None } else { Some(instance.create_surface(window.clone()).expect("surface")) };
+        let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: surface.as_ref(),
             force_fallback_adapter: false,
             ..Default::default()
-        }))
-        .unwrap_or_else(|error| {
-            diagnostics::fatal(&format!("无法初始化显卡，请检查驱动：{error}"));
-            std::process::exit(1);
-        });
+        })) {
+            Ok(adapter) => adapter,
+            Err(_) => {
+                instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+                surface = if desktop_mode { None } else { Some(instance.create_surface(window.clone()).expect("surface")) };
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: surface.as_ref(),
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                }))
+                .unwrap_or_else(|error| {
+                    diagnostics::fatal(&format!("无法初始化显卡，请检查驱动：{error}"));
+                    std::process::exit(1);
+                })
+            }
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
             required_features: wgpu::Features::empty(),
@@ -2066,16 +2595,15 @@ impl ApplicationHandler<AppEvent> for App {
         let mut config = if let Some(surface) = &surface {
             surface.get_default_config(&adapter, size.width, size.height).expect("surface config")
         } else {
+            // 桌面模式直接渲染为 Bgra8Unorm，与 Windows DIBSection 格式一致，免去每帧 CPU 通道交换。
             wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                format: wgpu::TextureFormat::Rgba8Unorm, color_space: wgpu::SurfaceColorSpace::Auto,
+                format: wgpu::TextureFormat::Bgra8Unorm, color_space: wgpu::SurfaceColorSpace::Auto,
                 width: size.width, height: size.height, present_mode: wgpu::PresentMode::Fifo,
                 desired_maximum_frame_latency: 2, alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
                 view_formats: vec![],
             }
         };
-        // 官方贴图和渐变色都是 sRGB 数值，写入 sRGB surface 会被二次 gamma 编码，
-        // 整体洗白。强制用非 sRGB 视图，保持颜色与 APK 一致。
         if config.format == wgpu::TextureFormat::Bgra8UnormSrgb {
             config.format = wgpu::TextureFormat::Bgra8Unorm;
         }
@@ -2092,7 +2620,8 @@ impl ApplicationHandler<AppEvent> for App {
         #[cfg(windows)]
         if desktop_mode { self.desktop_bitmap = Some(desktop::LayeredBitmap::new(size.width, size.height).expect("桌面透明位图")); }
 
-        let gpu = Gpu::new(device, queue, config.format, size);
+        let mut gpu = Gpu::new(device, queue, config.format, size);
+        gpu.ensure_scene_textures(self.weather.scene());
         let state = EguiWinitState::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -2103,12 +2632,21 @@ impl ApplicationHandler<AppEvent> for App {
         );
         let scene = Scene::new(self.weather.scene(), &gpu.textures);
 
-        // 托盘
+        // 托盘（所有卡片项由 cards::ALL_CARDS 注册表自动生成）
         let menu = tray_icon::menu::Menu::new();
         let show_item = MenuItem::new("显示", true, None);
         let hide_item = MenuItem::new("隐藏", true, None);
         let quit_item = MenuItem::new("退出", true, None);
-        let location_item = MenuItem::new("位置设置…", true, None);
+        let location_item = MenuItem::new("天气与位置设置…", true, None);
+        let center_item = MenuItem::new("打开管理中心…", true, None);
+        let card_items: Vec<(&'static str, CheckMenuItem)> = cards::ALL_CARDS
+            .iter()
+            .map(|c| {
+                let title = format!("显示{}卡片", c.label);
+                let checked = self.business.data.preferences.card_visible(c.id);
+                (c.id, CheckMenuItem::new(title, true, checked, None))
+            })
+            .collect();
         let refresh_item = MenuItem::new("立即刷新", true, None);
         let real_item = CheckMenuItem::new("使用真实天气", true, !self.simulating, None);
         let autostart_item = CheckMenuItem::new("开机启动", cfg!(windows), self.autostart_enabled, None);
@@ -2123,6 +2661,9 @@ impl ApplicationHandler<AppEvent> for App {
         let _ = menu.append(&show_item);
         let _ = menu.append(&hide_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&center_item);
+        for (_, item) in &card_items { let _ = menu.append(item); }
+        let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&location_item);
         let _ = menu.append(&refresh_item);
         let _ = menu.append(&real_item);
@@ -2133,14 +2674,19 @@ impl ApplicationHandler<AppEvent> for App {
         let _ = menu.append(&autostart_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&quit_item);
-        let tray_icon = weather_tray_icon(self.weather);
+        let tray_icon = brand_tray_icon();
         let mut builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(format!("模拟天气 · {}", self.weather.label()));
         if let Some(ic) = tray_icon {
             builder = builder.with_icon(ic);
         }
         let tray = match builder.build() {
             Ok(tray) => Some(tray),
-            Err(error) => { diagnostics::fatal(&format!("无法创建系统托盘：{error}")); el.exit(); return; }
+            Err(error) => {
+                self.fatal_exit = true;
+                diagnostics::fatal(&format!("无法创建系统托盘：{error}"));
+                el.exit();
+                return;
+            }
         };
         if let Some(tray) = &tray {
             tray.set_show_menu_on_left_click(false);
@@ -2224,6 +2770,8 @@ impl ApplicationHandler<AppEvent> for App {
         self.egui_state = Some(state);
         self.scene = Some(scene);
         self.tray = tray;
+        self.center_item=Some(center_item);
+        self.card_items=card_items;
         self.show_item = Some(show_item);
         self.hide_item = Some(hide_item);
         self.quit_item = Some(quit_item);
@@ -2239,21 +2787,48 @@ impl ApplicationHandler<AppEvent> for App {
         window.set_visible(self.visible);
         #[cfg(windows)]
         if let Some(host) = &self.desktop { host.show_above_icons(window); }
-        if !self.simulating && self.settings.location.is_some() { self.request_weather(true); }
+        if !self.simulating && self.settings.location.is_some() && !self.fetching { self.request_weather(true); }
         self.window.as_ref().expect("window").request_redraw();
-        if std::env::args().any(|arg| arg == "--verify-precipitation" || arg == "--precipitation") { let _ = self.proxy.send_event(AppEvent::OpenPrecipitation); }
+        if self.verify_precipitation || self.open_precipitation_on_start {
+            let _ = self.proxy.send_event(AppEvent::OpenPrecipitation);
+        }
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::OpenPrecipitation => self.open_precipitation(el),
+            AppEvent::RetryWeather => self.request_weather(false),
             AppEvent::Show => {
                 eprintln!("[instance] 收到唤醒请求，恢复已有卡片");
                 self.set_visible(true);
+                self.manager.go(business_ui::Page::Tasks);
+                if !self.location_dialog.open {
+                    self.location_dialog.show_settings(&self.settings);
+                }
+                if let Some(window) = &self.manager_window {
+                    window.window.set_minimized(false);
+                    window.window.set_visible(true);
+                    window.window.focus_window();
+                    window.window.request_redraw();
+                }
                 if let Some(settings) = &self.settings_window { settings.window.set_minimized(false); settings.window.focus_window(); }
             }
             AppEvent::Menu(event) => {
-                if self.quit_item.as_ref().is_some_and(|i| event.id == *i.id()) {
+                if self.center_item.as_ref().is_some_and(|i| event.id == *i.id()) {
+                    self.manager.go(business_ui::Page::Tasks);
+                    if let Some(w) = &self.manager_window {
+                        w.window.set_minimized(false);
+                        w.window.set_visible(true);
+                        w.window.focus_window();
+                        w.window.request_redraw();
+                    }
+                } else if let Some((card_id, _)) = self.card_items.iter().find(|(_, i)| event.id == *i.id()).map(|(id, i)| (*id, i)) {
+                    let next = !self.business.data.preferences.card_visible(card_id);
+                    self.business.mutate(|d| d.preferences.set_card_visible(card_id, next));
+                    if card_id == cards::CARD_WEATHER {
+                        self.set_visible(next);
+                    }
+                } else if self.quit_item.as_ref().is_some_and(|i| event.id == *i.id()) {
                     el.exit();
                 } else if self.show_item.as_ref().is_some_and(|i| event.id == *i.id()) {
                     self.set_visible(true);
@@ -2261,9 +2836,9 @@ impl ApplicationHandler<AppEvent> for App {
                     self.set_visible(false);
                 } else if self.location_item.as_ref().is_some_and(|i| event.id == *i.id()) {
                     self.open_location_settings();
-                } else if self.refresh_item.as_ref().is_some_and(|i| event.id == *i.id()) {
-                    self.use_real_weather();
-                } else if self.real_item.as_ref().is_some_and(|i| event.id == *i.id()) {
+                } else if self.refresh_item.as_ref().is_some_and(|i| event.id == *i.id())
+                    || self.real_item.as_ref().is_some_and(|i| event.id == *i.id())
+                {
                     self.use_real_weather();
                 } else if self.autostart_item.as_ref().is_some_and(|i| event.id == *i.id()) {
                     self.toggle_autostart();
@@ -2326,14 +2901,24 @@ impl ApplicationHandler<AppEvent> for App {
                 self.fetching = false;
                 match result {
                     Ok(snapshot) => {
+                        let snapshot = *snapshot;
+                        if self.settings.provider == qweather::WeatherProvider::QWeather {
+                            self.last_qweather_request = Some(std::time::Instant::now());
+                        }
                         if self.settings.network_location {
                             self.settings.location = Some(snapshot.location.clone());
                             if let Err(error) = weather_data::save_settings(&self.settings) { eprintln!("{error}"); }
                         }
                         self.cached = false;
                         self.last_weather_error.clear();
-                        if !std::env::args().any(|arg| arg.starts_with("--verify-")) {
-                            if let Err(error) = weather_cache::save(&self.settings, &snapshot) { eprintln!("[cache] 保存天气失败：{error}"); }
+                        if !ui_feedback::is_verify_mode() {
+                            let settings_copy = self.settings.clone();
+                            let snap_copy = snapshot.clone();
+                            std::thread::spawn(move || {
+                                if let Err(error) = weather_cache::save(&settings_copy, &snap_copy) {
+                                    eprintln!("[cache] 保存天气失败：{error}");
+                                }
+                            });
                         }
                         if !self.simulating {
                             self.switch(snapshot.weather);
@@ -2347,9 +2932,12 @@ impl ApplicationHandler<AppEvent> for App {
                     Err(error) => {
                         if self.verify_real { panic!("真实天气验证失败：{error}"); }
                         eprintln!("[weather] {error}");
+                        if self.settings.provider == qweather::WeatherProvider::QWeather && error.contains("429") {
+                            self.last_qweather_request = Some(std::time::Instant::now());
+                        }
                         self.last_weather_error = format!("最近更新失败：{error}");
                         if !self.simulating {
-                            self.data.status = if self.cached { "更新失败 · 显示缓存天气".into() } else if self.last_real.is_some() { "更新失败 · 显示上次天气".into() } else { "获取失败 · 右键托盘重试".into() };
+                            self.data.status = if self.cached { "更新失败 · 显示缓存天气".into() } else if self.last_real.is_some() { "更新失败 · 显示上次天气".into() } else { "获取失败 · 点击重试".into() };
                         }
                         let retry_seconds = if self.settings.provider == qweather::WeatherProvider::QWeather { self.settings.refresh_seconds() } else { 60 };
                         self.next_refresh = std::time::Instant::now() + std::time::Duration::from_secs(retry_seconds);
@@ -2366,11 +2954,15 @@ impl ApplicationHandler<AppEvent> for App {
                     Err(error) => self.location_dialog.message = error,
                 }
                 if let Some(settings) = &self.settings_window { settings.window.request_redraw(); }
+                if let Some(manager) = &self.manager_window { manager.window.request_redraw(); }
             }
         }
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.fatal_exit {
+            return;
+        }
         if self.window.is_none() {
             self.resumed(el);
             if self.window.is_none() {
@@ -2378,12 +2970,23 @@ impl ApplicationHandler<AppEvent> for App {
                 return;
             }
         }
+        let now = std::time::Instant::now();
+        #[cfg(windows)]
+        let mut shared_host = None;
         #[cfg(windows)]
         {
-            let now = std::time::Instant::now();
+            let any_desktop_visible = self.visible || self.card_windows.values().any(|w| w.visible);
             if now >= self.next_desktop_check {
-                if let (Some(host), Some(window)) = (&mut self.desktop, &self.window) {
-                    if let Err(error) = host.refresh(window) { eprintln!("[desktop] {error}"); }
+                if theme_palette::selected() == theme_palette::Theme::System {
+                    theme_palette::refresh_system();
+                }
+                if any_desktop_visible && !self.inspect_window {
+                    shared_host = desktop::DesktopHost::find();
+                    if let (Some(current), Some(host), Some(window)) = (shared_host, &mut self.desktop, &self.window)
+                        && let Err(error) = host.sync_with(current, window)
+                    {
+                        eprintln!("[desktop] {error}");
+                    }
                 }
                 self.next_desktop_check = now + std::time::Duration::from_secs(2);
             }
@@ -2393,65 +2996,158 @@ impl ApplicationHandler<AppEvent> for App {
             }
         }
         self.sync_settings_window(el);
-        if std::time::Instant::now() >= self.next_notification_check {
+        self.check_timer_notifications();
+        #[cfg(windows)]
+        self.sync_business_windows(el, shared_host);
+        #[cfg(not(windows))]
+        self.sync_business_windows(el, None);
+        if self.manager.toggle_autostart { self.manager.toggle_autostart = false; self.toggle_autostart(); }
+        if now >= self.next_notification_check {
             self.check_notifications();
-            self.next_notification_check = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            self.check_task_notifications();
+            self.next_notification_check = now + std::time::Duration::from_secs(60);
         }
-        if !self.simulating && !self.fetching && self.settings.location.is_some() && std::time::Instant::now() >= self.next_refresh {
+        if !self.simulating && !self.fetching && self.settings.location.is_some() && now >= self.next_refresh {
             self.request_weather(false);
         }
-        if !self.visible && self.settings_window.is_none() && self.precipitation_window.is_none() {
-            if !self.simulating && self.settings.location.is_some() && !self.fetching {
-                let mut wake = self.next_refresh;
-                if self.settings.notifications.enabled { wake = wake.min(self.next_notification_check); }
-                #[cfg(windows)]
-                if self.desktop.is_some() { wake = wake.min(self.next_desktop_check); }
-                el.set_control_flow(ControlFlow::WaitUntil(wake));
-            } else {
-                #[cfg(windows)]
-                if self.desktop.is_some() {
-                    el.set_control_flow(ControlFlow::WaitUntil(self.next_desktop_check));
-                    return;
-                }
-                el.set_control_flow(ControlFlow::Wait);
-            }
-            return;
+
+        // 辅助窗口（管理中心/设置/降水详情）按需重绘：仅在有动画、校验或 egui 请求定时刷新时唤醒，静止时 0 FPS。
+        if let Some(settings) = &self.settings_window
+            && settings.needs_repaint()
+        {
+            settings.window.request_redraw();
         }
-        let now = std::time::Instant::now();
-        let widget_deadline = self.last_frame + FRAME_INTERVAL;
-        let settings_deadline = self.settings_window.as_ref().map(|window| window.last_frame + FRAME_INTERVAL)
-            .into_iter().chain(self.precipitation_window.as_ref().map(|window| window.last_frame + FRAME_INTERVAL)).min();
-        let deadline = match (self.visible, settings_deadline) {
-            (true, Some(settings)) => widget_deadline.min(settings),
-            (true, None) => widget_deadline,
-            (false, Some(settings)) => settings,
-            (false, None) => return,
-        };
-        if now >= deadline {
-            if self.visible && now >= widget_deadline {
-                if let Some(w) = &self.window { w.request_redraw(); }
-            }
-            if let Some(settings) = &self.settings_window {
-                if now >= settings.last_frame + FRAME_INTERVAL { settings.window.request_redraw(); }
-            }
-            if let Some(details) = &self.precipitation_window {
-                if now >= details.last_frame + FRAME_INTERVAL { details.window.request_redraw(); }
-            }
-            el.set_control_flow(ControlFlow::WaitUntil(now + FRAME_INTERVAL));
+        if let Some(details) = &self.precipitation_window
+            && details.needs_repaint()
+        {
+            details.window.request_redraw();
+        }
+        if let Some(manager) = &self.manager_window
+            && (manager.needs_repaint()
+                || (self.manager.animating() && manager.last_frame.elapsed() >= std::time::Duration::from_millis(16)))
+        {
+            manager.window.request_redraw();
+        }
+
+        // 天气卡片在晴天静止或开启减少动态效果且非淡入过渡时，自动降频到 1Hz，大幅降低空闲 GPU/CPU 消耗。
+        let weather_static = !self.demo
+            && self.fade >= 1.0
+            && !self.verify_rounding
+            && !self.verify_scenes
+            && !self.verify_thunder
+            && !self.verify_desktop
+            && !self.verify_tray
+            && !self.verify_real
+            && (self.weather == Weather::Sunny || !ui_feedback::motion_allowed());
+        let weather_interval = if weather_static {
+            std::time::Duration::from_secs(1)
         } else {
-            el.set_control_flow(ControlFlow::WaitUntil(deadline));
+            FRAME_INTERVAL
+        };
+        let mut wake = self.next_notification_check;
+        if let Some(deadline) = self.business.data.timer.deadline {
+            let seconds = deadline.saturating_sub(business::now()).max(1) as u64;
+            wake = wake.min(now + std::time::Duration::from_secs(seconds.min(1)));
         }
+        if !self.simulating && self.settings.location.is_some() && !self.fetching {
+            wake = wake.min(self.next_refresh);
+        }
+        #[cfg(windows)]
+        if self.visible || self.card_windows.values().any(|w| w.visible) {
+            wake = wake.min(self.next_desktop_check);
+        }
+        if self.visible {
+            let widget_deadline = self.last_frame + weather_interval;
+            if now >= widget_deadline {
+                if let Some(w) = &self.window { w.request_redraw(); }
+                wake = wake.min(now + weather_interval);
+            } else {
+                wake = wake.min(widget_deadline);
+            }
+        }
+        if let Some(s) = &self.settings_window
+            && let Some(t) = s.next_wakeup()
+        {
+            wake = wake.min(t);
+        }
+        if let Some(p) = &self.precipitation_window
+            && let Some(t) = p.next_wakeup()
+        {
+            wake = wake.min(t);
+        }
+        if let Some(m) = &self.manager_window {
+            if self.manager.animating() {
+                wake = wake.min(now + std::time::Duration::from_millis(16));
+            } else if let Some(t) = m.next_wakeup() {
+                wake = wake.min(t);
+            }
+        }
+        #[cfg(windows)]
+        for w in self.card_windows.values() {
+            if w.visible {
+                if w.animating(&self.manager) {
+                    wake = wake.min(now + std::time::Duration::from_millis(16));
+                } else {
+                    let ms = if ui_feedback::is_verify_mode() { 500 } else { w.refresh_ms(&self.business) };
+                    wake = wake.min(w.last_frame + std::time::Duration::from_millis(ms));
+                }
+            }
+        }
+        el.set_control_flow(ControlFlow::WaitUntil(wake));
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: winit::window::WindowId, event: WindowEvent) {
+        if self.manager_window.as_ref().is_some_and(|w| w.window.id() == id) {
+            if matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
+                self.manager.open = false;
+                self.manager_window = None;
+                self.location_dialog.open = false;
+                return;
+            }
+            if let (Some(w), Some(gpu)) = (&mut self.manager_window, &self.gpu) {
+                w.on_event(&event, &gpu.device);
+                if matches!(event, WindowEvent::RedrawRequested) {
+                    if let Some(action) = w.draw_manager(&mut self.manager, &mut self.business, &mut self.location_dialog, self.autostart_enabled, &gpu.device, &gpu.queue) {
+                        let _ = self.proxy.send_event(AppEvent::SettingsAction(action));
+                    }
+                    if w.verified { el.exit(); }
+                }
+            }
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(card_id) = self
+            .card_windows
+            .iter()
+            .find(|(_, w)| w.window.id() == id)
+            .map(|(cid, _)| *cid)
+        {
+            if matches!(event, WindowEvent::Destroyed) {
+                self.card_windows.remove(card_id);
+                return;
+            }
+            if matches!(event, WindowEvent::CloseRequested) {
+                self.business.mutate(|d| d.preferences.set_card_visible(card_id, false));
+                return;
+            }
+            if let (Some(w), Some(gpu)) = (self.card_windows.get_mut(card_id), &self.gpu) {
+                w.event(&event, &self.business);
+                if matches!(event, WindowEvent::RedrawRequested) {
+                    w.draw(gpu, &mut self.manager, &mut self.business, self.verify_cards);
+                }
+            }
+            return;
+        }
         if self.precipitation_window.as_ref().is_some_and(|window| window.window.id() == id) {
             let close = matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) || matches!(&event,
                 WindowEvent::KeyboardInput { event, .. } if event.state == winit::event::ElementState::Pressed && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape));
             if close { self.precipitation_window = None; eprintln!("[precipitation] 详情已关闭，天气卡片继续运行"); return; }
-            let details = self.precipitation_details();
             if let (Some(window), Some(gpu)) = (&mut self.precipitation_window, &self.gpu) {
                 window.on_event(&event, &gpu.device);
-                if matches!(event, WindowEvent::RedrawRequested) {
+            }
+            if matches!(event, WindowEvent::RedrawRequested) {
+                let details = self.precipitation_details();
+                if let (Some(window), Some(gpu)) = (&mut self.precipitation_window, &self.gpu) {
                     window.draw_detail(&details, &gpu.device, &gpu.queue);
                     if window.verified { el.exit(); }
                 }
@@ -2460,7 +3156,7 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         }
         if self.settings_window.as_ref().is_some_and(|settings| settings.window.id() == id) {
-            let close = matches!(event, WindowEvent::CloseRequested) || matches!(&event,
+            let close = matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) || matches!(&event,
                 WindowEvent::KeyboardInput { event, .. } if event.state == winit::event::ElementState::Pressed && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape));
             if close { self.close_location_settings(); return; }
             if let (Some(settings), Some(gpu)) = (&mut self.settings_window, &self.gpu) {
@@ -2475,42 +3171,52 @@ impl ApplicationHandler<AppEvent> for App {
             self.sync_settings_window(el);
             return;
         }
-        if !self.window.as_ref().is_some_and(|window| window.id() == id) { return; }
+        if self.window.as_ref().is_none_or(|window| window.id() != id) { return; }
         if let (Some(w), Some(state)) = (&self.window, &mut self.egui_state) {
             let _ = state.on_window_event(w, &event);
         }
         match event {
             #[cfg(windows)]
             WindowEvent::Destroyed if self.desktop.is_some() => {
-                // Explorer 重建桌面后重新创建子窗口，后台天气和进程继续存活。
+                // Explorer 重建桌面后释放旧窗口、托盘与 GPU 资源，下轮 resumed() 自动重建。
+                self.tray = None;
                 self.settings_window = None;
+                self.manager_window = None;
+                self.card_windows.clear();
                 self.precipitation_window = None;
                 self.surface = None;
                 self.window = None;
                 self.config = None;
                 self.egui_state = None;
+                self.desktop_output = None;
                 self.gpu = None;
                 self.adapter = None;
                 self.instance = None;
                 self.desktop = None;
                 self.desktop_bitmap = None;
-                self.desktop_output = None;
                 self.frames = 0;
             }
             #[cfg(windows)]
             WindowEvent::Moved(position) if self.desktop.is_some() => {
-                // 子窗口的 Moved 参数相对宿主；保存屏幕坐标以兼容多显示器。
                 let position = self.window.as_ref().and_then(|w| w.outer_position().ok()).unwrap_or(position);
                 self.pending_position = Some((position, std::time::Instant::now() + std::time::Duration::from_millis(600)));
             }
             WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.egui_ctx.set_zoom_factor((WIDGET_WIDTH as f32 / WIDTH as f32) / scale_factor as f32);
+                if let Some(w) = &self.window { w.request_redraw(); }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) {
-                    if self.location_dialog.open { self.close_location_settings(); }
-                    else if self.inspect_window || !cfg!(windows) { el.exit(); }
-                }
-                if event.state == winit::event::ElementState::Pressed && event.logical_key == winit::keyboard::Key::Character("l".into()) {
-                    if !self.location_dialog.open { self.open_location_settings(); }
+                if event.state == winit::event::ElementState::Pressed {
+                    if event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) {
+                        if self.settings_window.is_some() { self.close_location_settings(); }
+                        else if self.inspect_window || !cfg!(windows) { el.exit(); }
+                    }
+                    if event.logical_key == winit::keyboard::Key::Character("l".into())
+                        && !self.location_dialog.open
+                    {
+                        self.open_location_settings();
+                    }
                 }
             }
             WindowEvent::MouseInput {
@@ -2518,8 +3224,13 @@ impl ApplicationHandler<AppEvent> for App {
                 button: winit::event::MouseButton::Left,
                 ..
             } => {
-                if !self.location_dialog.open && !self.egui_ctx.pointer_latest_pos().is_some_and(|position| card_ui::notice_rect().contains(position)) {
-                    if let Some(w) = &self.window { let _ = w.drag_window(); }
+                let locked = self.business.data.preferences.card_locked(cards::CARD_WEATHER);
+                let hit_interactive = self
+                    .egui_ctx
+                    .pointer_latest_pos()
+                    .is_some_and(|position| card_ui::interactive_rect(&self.data, position));
+                if !locked && !hit_interactive && let Some(w) = &self.window {
+                    let _ = w.drag_window();
                 }
             }
             WindowEvent::Resized(size) => {
@@ -2532,25 +3243,30 @@ impl ApplicationHandler<AppEvent> for App {
                         config.height = size.height;
                         surface.configure(device, config);
                     }
-                    if self.desktop_output.is_some() {
-                        if let (Some(gpu), Some(config)) = (&self.gpu, &mut self.config) {
-                            config.width = size.width;
-                            config.height = size.height;
-                            self.desktop_output = Some(desktop_output_texture(&gpu.device, size, config.format));
-                        }
+                    if self.desktop_output.is_some()
+                        && let (Some(gpu), Some(config)) = (&self.gpu, &mut self.config)
+                    {
+                        config.width = size.width;
+                        config.height = size.height;
+                        self.desktop_output = Some(desktop_output_texture(&gpu.device, size, config.format));
                     }
                 }
             }
             WindowEvent::RedrawRequested => self.draw(el),
             _ => {}
         }
-
     }
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         #[cfg(windows)]
-        if let Some((position, _)) = self.pending_position.take() {
-            if let Err(error) = desktop::save_position(position) { eprintln!("[desktop] 保存位置失败：{error}"); }
+        for w in self.card_windows.values_mut() {
+            w.flush(&mut self.business);
+        }
+        #[cfg(windows)]
+        if let Some((position, _)) = self.pending_position.take()
+            && let Err(error) = desktop::save_position(position)
+        {
+            eprintln!("[desktop] 保存位置失败：{error}");
         }
     }
 }
@@ -2570,8 +3286,10 @@ impl App {
                 self.switch(DEMO[self.demo_index]);
             }
         }
-        if !self.simulating {
-            if let Some(snapshot) = &self.last_real { self.data.notice = snapshot.notice(); }
+        if !self.simulating
+            && let Some(snapshot) = &self.last_real
+        {
+            self.data.notice = snapshot.notice();
         }
 
         if self.fade < 1.0 {
@@ -2585,63 +3303,76 @@ impl App {
             (&self.window, &mut self.gpu, &mut self.scene)
         else { return };
 
-        // 更新两个场景（旧场景在淡出期间继续动，和 APK 一样）
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+
         scene.update(dt);
         if let Some(prev) = &mut self.prev_scene { prev.update(dt); }
 
-        // 1) 当前场景 → 离屏 B
         let b_view = gpu.off_b.clone();
         gpu.render_scene(scene, &b_view, self.weather, &self.data);
 
-        // 2) 旧场景 → 离屏 A
         let use_prev = self.prev_scene.is_some() && self.fade < 1.0;
-        if use_prev {
-            if let Some(prev) = &self.prev_scene {
-                let a_view = gpu.off_a.clone();
-                gpu.render_scene(prev, &a_view, self.prev_weather, &self.prev_data);
-            }
+        if use_prev
+            && let Some(prev) = &self.prev_scene
+        {
+            let a_view = gpu.off_a.clone();
+            gpu.render_scene(prev, &a_view, self.prev_weather, &self.prev_data);
         }
 
-        let frame = if let Some(surface) = &self.surface { Some(match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) => f,
-            wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            other => {
-                eprintln!("[livecard] surface state: {:?}", other);
-                return;
-            }
-        }) } else { None };
-        let texture = frame.as_ref().map(|frame| &frame.texture).or(self.desktop_output.as_ref()).expect("输出纹理");
+        let frame = if let Some(surface) = &self.surface {
+            Some(match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(f) => f,
+                wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+                other => {
+                    eprintln!("[livecard] surface state: {:?}, reconfiguring", other);
+                    if let Some(config) = &mut self.config {
+                        config.width = size.width;
+                        config.height = size.height;
+                        surface.configure(&gpu.device, config);
+                    }
+                    window.request_redraw();
+                    return;
+                }
+            })
+        } else {
+            None
+        };
+        let Some(texture) = frame.as_ref().map(|frame| &frame.texture).or(self.desktop_output.as_ref()) else {
+            return;
+        };
+        let tex_size = texture.size();
+        if tex_size.width == 0 || tex_size.height == 0 {
+            return;
+        }
         let target = texture.create_view(&Default::default());
-
-        let size = window.inner_size();
+        let render_size = PhysicalSize::new(tex_size.width, tex_size.height);
         let format = self.config.as_ref().expect("config").format;
-        gpu.resize_composed(size, format);
-        // 3) 按物理尺寸合成背景，暂不裁圆角。
+        gpu.resize_composed(render_size, format);
         gpu.composite(&gpu.composed, self.fade, false);
 
-        // 4) egui 文字叠在上面
         if !self.no_egui {
             let Some(mut state) = self.egui_state.take() else { return };
             self.egui_ctx.set_zoom_factor(
-                (size.width as f32 / WIDTH as f32) / window.scale_factor() as f32
+                (render_size.width as f32 / WIDTH as f32) / window.scale_factor() as f32
             );
             let mut input = state.take_egui_input(window);
-            // 缩放在 egui 本帧开始时生效，避免首帧或跨 DPI 显示器时使用旧的裁切范围。
             input.screen_rect = Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32)
             ));
-            let mut open_precipitation = false;
+            let mut card_action = card_ui::CardAction::default();
             let full_output = self.egui_ctx.run_ui(input, |ctx| {
-                open_precipitation = ui(ctx, self.weather, &self.data);
+                card_action = ui(ctx, self.weather, &self.data);
             });
-            if open_precipitation { let _ = self.proxy.send_event(AppEvent::OpenPrecipitation); }
+            if card_action.open_details { let _ = self.proxy.send_event(AppEvent::OpenPrecipitation); }
+            if card_action.retry { let _ = self.proxy.send_event(AppEvent::RetryWeather); }
             state.handle_platform_output(window, full_output.platform_output);
-            // 使用 egui 本帧的实际 DPI，保持排版、字体栅格化和 scissor 一致。
             let pixels_per_point = full_output.pixels_per_point;
             let jobs = self.egui_ctx.tessellate(full_output.shapes, pixels_per_point);
-            let size = window.inner_size();
             let screen = ScreenDescriptor {
-                size_in_pixels: [size.width, size.height],
+                size_in_pixels: [render_size.width, render_size.height],
                 pixels_per_point,
             };
             let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("egui") });
@@ -2670,14 +3401,12 @@ impl App {
                 });
                 gpu.egui.render(&mut pass.forget_lifetime(), &jobs, &screen);
             }
+            gpu.queue.submit(callbacks.into_iter().chain(std::iter::once(encoder.finish())));
             for id in &full_output.textures_delta.free {
                 gpu.egui.free_texture(id);
             }
-            gpu.queue.submit(std::iter::once(encoder.finish()));
-            for cb in callbacks { gpu.queue.submit(std::iter::once(cb)); }
             self.egui_state = Some(state);
         }
-        // 5) 所有背景、图标、文字统一预乘 alpha 后裁圆角，透明处 RGB=0。
         gpu.composite(&target, 1.0, true);
         if self.verify_real && self.last_real.is_some() && self.fade == 1.0 && self.frames > 8 {
             assert!(!self.simulating);
@@ -2697,19 +3426,18 @@ impl App {
             let intensity = scene.thunder.as_ref().expect("雷阵雨应有闪电状态").intensity();
             match self.thunder_verification_stage {
                 0 if self.frames >= 12 && intensity == 0.0 => {
-                    self.thunder_baseline = gpu.read_texture(texture);
-                    image::save_buffer("verified-thunder-calm.png", &self.thunder_baseline, size.width, size.height, image::ColorType::Rgba8).expect("保存雷雨平静帧");
+                    self.thunder_baseline = gpu.read_texture(texture).expect("读取雷雨平静帧");
+                    image::save_buffer("verified-thunder-calm.png", &self.thunder_baseline, render_size.width, render_size.height, image::ColorType::Rgba8).expect("保存雷雨平静帧");
                     self.thunder_verification_stage = 1;
                 }
                 1 | 3 if intensity > 0.7 => {
-                    let rgba = gpu.read_texture(texture);
+                    let rgba = gpu.read_texture(texture).expect("读取雷雨闪光帧");
                     let mut difference = 0.0f32;
                     let mut bright_pixels = 0;
                     let mut count = 0;
-                    // 闪电位于温度和右上图标之间；排除文字，只比较天空。
                     for y in 4..112 {
                         for x in 174..267 {
-                            let index = ((y * size.width + x) * 4) as usize;
+                            let index = ((y * render_size.width + x) * 4) as usize;
                             let current = rgba[index..index + 3].iter().map(|v| *v as f32).sum::<f32>() / 3.0;
                             let baseline = self.thunder_baseline[index..index + 3].iter().map(|v| *v as f32).sum::<f32>() / 3.0;
                             difference += current - baseline;
@@ -2721,7 +3449,7 @@ impl App {
                     assert!(average > 12.0, "天空没有实际闪光：平均亮度差={average}");
                     assert!(bright_pixels > 50, "没有实际闪电线条：亮像素={bright_pixels}");
                     let filename = if self.thunder_verification_stage == 1 { "verified-thunder-flash.png" } else { "verified-thunder-flash-2.png" };
-                    image::save_buffer(filename, &rgba, size.width, size.height, image::ColorType::Rgba8).expect("保存闪电帧");
+                    image::save_buffer(filename, &rgba, render_size.width, render_size.height, image::ColorType::Rgba8).expect("保存闪电帧");
                     eprintln!("[verify thunder] 闪光阶段={} 平均亮度差={average:.1} 闪电亮像素={bright_pixels}", self.thunder_verification_stage);
                     self.thunder_verification_stage += 1;
                 }
@@ -2735,11 +3463,24 @@ impl App {
             }
             assert!(self.frames < 300, "等待闪电验证超时");
         }
-        // wgpu 30 必须显式 present，仅 drop 会丢弃这一帧。
         #[cfg(windows)]
         if let Some(bitmap) = &mut self.desktop_bitmap {
-            let rgba = gpu.read_texture(texture);
-            bitmap.present(window, &rgba, size.width, size.height).expect("显示桌面透明帧");
+            let is_bgra = matches!(texture.format(), wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+            match gpu.read_texture_raw(texture) {
+                Ok(raw) => {
+                    let result = if is_bgra {
+                        bitmap.present_bgra(window, &raw, render_size.width, render_size.height)
+                    } else {
+                        bitmap.present(window, &raw, render_size.width, render_size.height)
+                    };
+                    if let Err(err) = result {
+                        eprintln!("[desktop] 呈现天气透明帧跳过：{err}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[desktop] GPU 回读天气帧跳过：{err}");
+                }
+            }
         }
         self.frames += 1;
         if self.verify_desktop && self.frames >= 12 {
@@ -2753,7 +3494,7 @@ impl App {
                     assert_eq!(window.outer_position().unwrap(), moved, "桌面子窗口移动失败");
                     assert_eq!(desktop::saved_position(), Some(moved), "移动后的位置没有保存");
                     if self.verify_desktop_screen {
-                        desktop::verify_screen(window, &gpu.read_texture(texture), size.width, size.height);
+                        desktop::verify_screen(window, &gpu.read_texture(texture).expect("屏幕核对像素"), render_size.width, render_size.height);
                     }
                     host.set_position(window, original);
                     desktop::save_position(original).expect("恢复验证前的位置");
@@ -2791,18 +3532,9 @@ fn desktop_output_texture(device: &wgpu::Device, size: PhysicalSize<u32>, format
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let verifying = args.iter().any(|arg| arg.starts_with("--verify-"));
-    let _log = if verifying { None } else {
-        match diagnostics::initialize() {
-            Ok(log) => Some(log),
-            Err(error) => { diagnostics::fatal(&format!("无法创建本地日志：{error}")); std::process::exit(1); }
-        }
-    };
-    if !verifying {
-        let original_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            original_hook(info);
-            diagnostics::fatal(&format!("程序遇到错误，将退出：{info}"));
-        }));
+    if args.iter().any(|a| a == "--verify-audio" || a == "--verify-audio-playback") {
+        if let Err(error) = ui_feedback::verify(args.iter().any(|a| a == "--verify-audio-playback")) { eprintln!("{error}"); std::process::exit(1); }
+        return;
     }
     #[cfg(windows)]
     if args.iter().any(|arg| arg == "--verify-instance") {
@@ -2855,8 +3587,15 @@ fn main() {
     let verify_scenes = args.iter().any(|a| a == "--verify-scenes");
     let verify_real = args.iter().any(|a| a == "--verify-real");
     let verify_settings = args.iter().any(|a| a == "--verify-settings");
+    let verify_cards = args.iter().any(|a| a == "--verify-cards");
+    let verify_manager = args.iter().any(|a| a == "--verify-manager");
+    let verify_countdowns = args.iter().any(|a| a == "--verify-countdowns");
+    let verify_precipitation = args.iter().any(|a| a == "--verify-precipitation");
+    let open_precipitation = args.iter().any(|a| a == "--precipitation");
     let open_settings = verify_settings || args.iter().any(|a| a == "--settings");
-    let real_mode = verify_real || !(demo || verify_settings || verify_desktop || verify_thunder || verify_scenes || verify_tray || verify_rounding || args.iter().any(|a| a == "--weather" || a == "--verify-precipitation"));
+    let real_mode = verify_real || !(demo || verify_settings || verify_desktop || verify_thunder || verify_scenes || verify_tray || verify_rounding || verify_precipitation || verify_manager || verify_cards || verify_countdowns || args.iter().any(|a| a == "--weather"));
+
+    // 先做单实例检查，再初始化日志文件：避免二次启动唤醒已有实例时因轮换 livecard.log 触发文件占用报错。
     #[cfg(windows)]
     let mut running_instance = if !verifying && !inspect_window && real_mode {
         match single_instance::Instance::acquire("RainReminder.LiveCard") {
@@ -2865,6 +3604,21 @@ fn main() {
             Err(error) => { diagnostics::fatal(&error); std::process::exit(1); }
         }
     } else { None };
+
+    if !verifying {
+        if let Err(error) = diagnostics::initialize() {
+            diagnostics::fatal(&format!("无法创建本地日志：{error}"));
+            std::process::exit(1);
+        }
+        let original_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            original_hook(info);
+            diagnostics::fatal(&format!("程序遇到错误，将退出：{info}"));
+        }));
+    }
+    // 在任何窗口创建之前声明进程 AUMID，符合 Windows Toast 通知 API 规范。
+    notifications::initialize_app_id();
+
     let weather = if real_mode { Weather::Dull } else { weather };
     let event_loop = winit::event_loop::EventLoop::<AppEvent>::with_user_event().build().expect("event loop");
     let proxy = event_loop.create_proxy();
@@ -2879,8 +3633,27 @@ fn main() {
     TrayIconEvent::set_event_handler(Some(move |event| {
         let _ = tray_proxy.send_event(AppEvent::Tray(event));
     }));
-    event_loop.run_app(&mut App::new(demo, weather, no_egui, inspect_window, verify_desktop,
-        verify_tray, verify_rounding, verify_scenes, verify_thunder, real_mode, verify_real, open_settings, proxy, menu_handler)).expect("run");
+    let opts = AppOptions {
+        demo,
+        weather,
+        no_egui,
+        inspect_window,
+        verify_desktop,
+        verify_tray,
+        verify_rounding,
+        verify_scenes,
+        verify_thunder,
+        real_mode,
+        verify_real,
+        open_settings,
+        verify_cards,
+        verify_manager,
+        verify_countdowns,
+        verify_settings,
+        verify_precipitation,
+        open_precipitation,
+    };
+    event_loop.run_app(&mut App::new(opts, proxy, menu_handler)).expect("run");
 }
 
 #[cfg(test)]

@@ -1,4 +1,12 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -6,6 +14,180 @@ use crate::{CardData, Weather};
 use crate::qweather::{QWeatherConfig, WeatherProvider};
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+const CLOCK_SKEW_TOLERANCE_SECS: i64 = 360;
+
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or("保存路径无效")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("livecard");
+    let temporary = parent.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
+    let mut file = std::fs::File::create(&temporary).map_err(|e| format!("写入临时文件失败：{e}"))?;
+    file.write_all(bytes).map_err(|e| format!("写入数据失败：{e}"))?;
+    let _ = file.sync_all();
+    drop(file);
+    if let Err(err) = std::fs::rename(&temporary, path) {
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+                if std::fs::rename(&temporary, path).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("保存文件失败：{err}"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn protect_secret(plain: &str) -> String {
+    if plain.is_empty() || plain.starts_with("dpapi:") {
+        return plain.to_string();
+    }
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            description: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut std::ffi::c_void,
+            prompt_struct: *const std::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    let mut bytes = plain.as_bytes().to_vec();
+    let input = DataBlob {
+        cb_data: bytes.len() as u32,
+        pb_data: bytes.as_mut_ptr(),
+    };
+    let mut output = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 || output.pb_data.is_null() {
+        return plain.to_string();
+    }
+    let slice = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) };
+    let mut encoded = String::with_capacity(6 + slice.len() * 2);
+    encoded.push_str("dpapi:");
+    for b in slice {
+        use std::fmt::Write as _;
+        let _ = write!(encoded, "{b:02x}");
+    }
+    unsafe {
+        LocalFree(output.pb_data.cast());
+    }
+    encoded
+}
+
+#[cfg(not(windows))]
+pub(crate) fn protect_secret(plain: &str) -> String {
+    plain.to_string()
+}
+
+#[cfg(windows)]
+pub(crate) fn unprotect_secret(stored: &str) -> String {
+    let Some(hex) = stored.strip_prefix("dpapi:") else {
+        return stored.to_string();
+    };
+    if !hex.len().is_multiple_of(2) {
+        return String::new();
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let Ok(text) = std::str::from_utf8(pair) else {
+            return String::new();
+        };
+        let Ok(byte) = u8::from_str_radix(text, 16) else {
+            return String::new();
+        };
+        bytes.push(byte);
+    }
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            description: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut std::ffi::c_void,
+            prompt_struct: *const std::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    let input = DataBlob {
+        cb_data: bytes.len() as u32,
+        pb_data: bytes.as_mut_ptr(),
+    };
+    let mut output = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 || output.pb_data.is_null() {
+        return String::new();
+    }
+    let slice = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) };
+    let plain = String::from_utf8(slice.to_vec()).unwrap_or_default();
+    unsafe {
+        LocalFree(output.pb_data.cast());
+    }
+    plain
+}
+
+#[cfg(not(windows))]
+pub(crate) fn unprotect_secret(stored: &str) -> String {
+    stored.strip_prefix("dpapi:").unwrap_or(stored).to_string()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Location {
@@ -49,6 +231,17 @@ impl Settings {
         Ok(())
     }
 
+    pub fn validate_notifications_only(&self) -> Result<(), String> {
+        if let Some(location) = &self.location {
+            location.validate()?;
+        }
+        if !(1..=60).contains(&self.refresh_minutes) {
+            return Err("刷新间隔须在 1 到 60 分钟之间".into());
+        }
+        self.notifications.validate()?;
+        Ok(())
+    }
+
     pub fn validate_weather(&self) -> Result<(), String> {
         self.validate()?;
         if self.provider == WeatherProvider::QWeather {
@@ -72,18 +265,42 @@ pub(crate) fn settings_path() -> PathBuf {
 pub(crate) fn load_settings() -> (Settings, Option<String>) {
     let path = settings_path();
     if path.exists() {
-        return match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|raw| serde_json::from_slice::<Settings>(&raw).map_err(|e| e.to_string())) {
-            Ok(settings) if settings.validate().is_ok() => (settings, None),
-            _ => (Settings::default(), Some("位置配置无法读取，请重新设置".into())),
+        return match std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| serde_json::from_slice::<Settings>(&raw).map_err(|e| e.to_string()))
+        {
+            Ok(mut settings) => {
+                settings.qweather.api_key = unprotect_secret(&settings.qweather.api_key);
+                let mut warning = None;
+                if let Some(location) = &settings.location
+                    && location.validate().is_err()
+                {
+                    settings.location = None;
+                    warning = Some("位置坐标无效，已保留其他配置，请重新填写位置".into());
+                }
+                if !(1..=60).contains(&settings.refresh_minutes) {
+                    settings.refresh_minutes = settings.refresh_minutes.clamp(1, 60);
+                }
+                if settings.notifications.validate().is_err() {
+                    settings.notifications = Default::default();
+                    warning.get_or_insert_with(|| "部分通知参数异常，已恢复通知默认设置".into());
+                }
+                (settings, warning)
+            }
+            Err(_) => (Settings::default(), Some("位置配置无法读取，请重新设置".into())),
         };
     }
-    // 第一次运行沿用用户原来保存的经纬度，不把演示地点当作真实位置。
-    let legacy = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
-    if let Ok(raw) = std::fs::read(legacy) {
-        if let Ok(value) = serde_json::from_slice::<Value>(&raw) {
-            if let (Some(latitude), Some(longitude)) = (value["lat"].as_f64(), value["lon"].as_f64()) {
-                let location = Location { latitude, longitude, place: value["place"].as_str().unwrap_or("我的位置").into() };
-                if location.validate().is_ok() { return (Settings { location: Some(location), ..Settings::default() }, None); }
+    #[cfg(debug_assertions)]
+    {
+        // 开发环境兼容旧版 RainReminder 根目录配置，Release 构建不内嵌构建路径。
+        let legacy = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config.json");
+        if let Ok(raw) = std::fs::read(legacy)
+            && let Ok(value) = serde_json::from_slice::<Value>(&raw)
+            && let (Some(latitude), Some(longitude)) = (value["lat"].as_f64(), value["lon"].as_f64())
+        {
+            let location = Location { latitude, longitude, place: value["place"].as_str().unwrap_or("我的位置").into() };
+            if location.validate().is_ok() {
+                return (Settings { location: Some(location), ..Settings::default() }, None);
             }
         }
     }
@@ -94,23 +311,50 @@ pub(crate) fn save_settings(settings: &Settings) -> Result<(), String> {
     save_settings_at(settings, &settings_path())
 }
 
-fn save_settings_at(settings: &Settings, path: &std::path::Path) -> Result<(), String> {
-    settings.validate()?;
-    std::fs::create_dir_all(path.parent().expect("settings parent")).map_err(|e| format!("创建配置目录失败：{e}"))?;
-    let raw = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, raw).map_err(|e| format!("保存位置失败：{e}"))?;
-    std::fs::rename(temporary, path).map_err(|e| format!("保存位置失败：{e}"))
+pub(crate) fn save_notifications_settings(settings: &Settings) -> Result<(), String> {
+    settings.validate_notifications_only()?;
+    write_settings_file(settings, &settings_path())
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().new_agent()
+fn save_settings_at(settings: &Settings, path: &std::path::Path) -> Result<(), String> {
+    settings.validate()?;
+    write_settings_file(settings, path)
+}
+
+fn write_settings_file(settings: &Settings, path: &std::path::Path) -> Result<(), String> {
+    let mut stored = settings.clone();
+    stored.qweather.api_key = protect_secret(&stored.qweather.api_key);
+    let raw = serde_json::to_vec_pretty(&stored).map_err(|e| e.to_string())?;
+    atomic_write(path, &raw)
+}
+
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build()
+            .new_agent()
+    })
+}
+
+fn url_encode_component(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
 }
 
 fn post_json(agent: &ureq::Agent, url: &str, body: Value) -> Result<Value, String> {
     let mut response = agent.post(url).header("User-Agent", USER_AGENT)
         .header("Referer", "https://www.caiyunapp.com/map/").send_json(body)
-        .map_err(|e| format!("天气请求失败：{e}"))?;
+        .map_err(|_| "天气服务网络请求失败，请检查网络后刷新".to_string())?;
     response.body_mut().read_json().map_err(|e| format!("天气响应无效：{e}"))
 }
 
@@ -126,7 +370,12 @@ fn parse_location(value: &Value) -> Result<Location, String> {
     let location = Location {
         latitude: value["latitude"].as_f64().ok_or("定位结果缺少纬度")?,
         longitude: value["longitude"].as_f64().ok_or("定位结果缺少经度")?,
-        place: value["city"].as_str().filter(|s| !s.is_empty()).or_else(|| value["region"].as_str()).unwrap_or("网络位置").into(),
+        place: value["city"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| value["region"].as_str().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("网络位置")
+            .into(),
     };
     location.validate()?;
     Ok(location)
@@ -135,6 +384,8 @@ fn parse_location(value: &Value) -> Result<Location, String> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
     pub updated_at: i64,
+    #[serde(default)]
+    pub fetched_at: i64,
     pub weather: Weather,
     pub data: CardData,
     pub location: Location,
@@ -143,35 +394,76 @@ pub(crate) struct Snapshot {
     pub(crate) unavailable_notice: String,
 }
 
+impl Snapshot {
+    pub(crate) fn freshness_epoch(&self) -> i64 {
+        if self.fetched_at > 0 { self.fetched_at } else { self.updated_at }
+    }
+    pub(crate) fn notice_at(&self, now: i64) -> String {
+        self.nowcast
+            .as_ref()
+            .map(|n| n.notice_at(now))
+            .unwrap_or_else(|| self.unavailable_notice.clone())
+    }
+    pub(crate) fn notice(&self) -> String {
+        self.notice_at(Utc::now().timestamp())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct MinuteForecast {
     pub(crate) values: Vec<f32>,
     pub(crate) epoch: i64,
     pub(crate) step_seconds: i64,
+    #[serde(default)]
+    pub(crate) per_step_mm: bool,
     pub(crate) weather: Weather,
     pub(crate) future: Vec<(i64, Weather)>,
     pub(crate) description: String,
 }
 
 impl MinuteForecast {
+    pub(crate) fn rate_mm_per_hour(&self, value: f32) -> f32 {
+        if self.per_step_mm && self.step_seconds > 0 {
+            value * (3600.0 / self.step_seconds as f32)
+        } else {
+            value
+        }
+    }
+
+    pub(crate) fn is_precipitating(&self, value: f32) -> bool {
+        // 统一按 mm/h 强度判断，避免彩云(mm/h)与和风(mm/5min) 12 倍阈值错配。
+        self.rate_mm_per_hour(value) > 0.05
+    }
+
     pub(crate) fn precipitation_event_at(&self, now: i64) -> Option<(Weather, i64, i64)> {
-        if self.step_seconds <= 0 || self.values.is_empty() || self.values.iter().any(|v| !v.is_finite() || *v < 0.0) { return None; }
+        if self.step_seconds <= 0
+            || self.values.is_empty()
+            || self.values.iter().any(|v| !v.is_finite() || *v < 0.0)
+            || self.epoch - now > CLOCK_SKEW_TOLERANCE_SECS
+        {
+            return None;
+        }
         let elapsed = ((now - self.epoch).max(0) / self.step_seconds) as usize;
         let remaining = self.values.get(elapsed..)?;
-        let start = remaining.iter().position(|p| *p > 0.01)?;
+        let start = remaining.iter().position(|p| self.is_precipitating(*p))?;
         let event_at = self.epoch + (elapsed + start) as i64 * self.step_seconds;
-        let end = remaining[start..].iter().position(|p| *p <= 0.01).map(|i| elapsed + start + i).unwrap_or(self.values.len());
+        let end = remaining[start..]
+            .iter()
+            .position(|p| !self.is_precipitating(*p))
+            .map(|i| elapsed + start + i)
+            .unwrap_or(self.values.len());
         let nearest = self.future.iter().min_by_key(|(t, _)| (*t - event_at).abs()).filter(|(t, _)| (*t - event_at).abs() <= 3600).map(|(_, weather)| *weather);
         let snow = nearest == Some(Weather::Snow) || (!matches!(nearest, Some(Weather::Rain | Weather::Thunder)) && (self.weather == Weather::Snow || self.description.contains('雪')));
         Some((if snow { Weather::Snow } else { Weather::Rain }, event_at, self.epoch + end as i64 * self.step_seconds))
     }
+
     pub(crate) fn notice_at(&self, now: i64) -> String {
         if self.step_seconds <= 0 || self.values.iter().any(|value| !value.is_finite() || *value < 0.0) { return "分钟级预报暂不可用".into(); }
-        if now < self.epoch { return "降水预报待生效".into(); }
-        let elapsed = ((now - self.epoch) / self.step_seconds) as usize;
+        if self.epoch - now > CLOCK_SKEW_TOLERANCE_SECS { return "降水预报待生效".into(); }
+        let elapsed = ((now - self.epoch).max(0) / self.step_seconds) as usize;
         let Some(remaining) = self.values.get(elapsed..) else { return "降水预报待更新".into() };
         if remaining.is_empty() { return "降水预报待更新".into(); }
-        let Some(start) = remaining.iter().position(|p| *p > 0.01) else {
+        let Some(start) = remaining.iter().position(|p| self.is_precipitating(*p)) else {
             let minutes = (self.epoch + self.values.len() as i64 * self.step_seconds - now + 59) / 60;
             let duration = friendly_duration(minutes);
             return format!("未来{duration}暂无降水");
@@ -181,16 +473,16 @@ impl MinuteForecast {
         let snow = nearest == Some(Weather::Snow) || (nearest != Some(Weather::Rain) && nearest != Some(Weather::Thunder)
             && (self.weather == Weather::Snow || self.description.contains('雪')));
         let rain = matches!(self.weather, Weather::Rain | Weather::Thunder) || matches!(nearest, Some(Weather::Rain | Weather::Thunder)) || self.description.contains('雨');
-        if start == 0 {
+        if start == 0 && target <= now {
             let kind = if snow { "下雪" } else if rain { "下雨" } else { "降水" };
-            let stop = remaining.iter().position(|p| *p <= 0.01);
+            let stop = remaining.iter().position(|p| !self.is_precipitating(*p));
             return match stop { Some(index) => {
                 let minutes = (self.epoch + (elapsed + index) as i64 * self.step_seconds - now + 59) / 60;
                 format!("正在{kind} · 约{}后停", friendly_duration(minutes))
             }, None => format!("正在{kind}") };
         }
         let kind = if snow { "可能下雪" } else if rain { "下雨" } else { "降水" };
-        let minutes = (target - now + 59) / 60;
+        let minutes = ((target - now).max(1) + 59) / 60;
         format!("约{}后{kind}", friendly_duration(minutes))
     }
 }
@@ -204,12 +496,6 @@ pub(crate) fn friendly_duration(minutes: i64) -> String {
     }
 }
 
-impl Snapshot {
-    pub(crate) fn notice(&self) -> String {
-        self.nowcast.as_ref().map(|n| n.notice_at(Utc::now().timestamp())).unwrap_or_else(|| self.unavailable_notice.clone())
-    }
-}
-
 pub(crate) fn fetch(location: &Location, settings: &Settings) -> Result<Snapshot, String> {
     if settings.provider == WeatherProvider::QWeather { return crate::qweather::fetch(location, &settings.qweather); }
     fetch_caiyun(location)
@@ -218,10 +504,10 @@ pub(crate) fn fetch(location: &Location, settings: &Settings) -> Result<Snapshot
 fn fetch_caiyun(location: &Location) -> Result<Snapshot, String> {
     location.validate()?;
     let agent = agent();
-    let ticket = post_json(&agent, "https://h5.caiyunapp.com/api/ticket", json!({}))?;
+    let ticket = post_json(agent, "https://h5.caiyunapp.com/api/ticket", json!({}))?;
     let ticket = ticket["ticket"].as_str().filter(|s| !s.is_empty()).ok_or("天气服务未返回 ticket")?;
     let target = format!("https://api.caiyunapp.com/v2.5/<t1>/{:.6},{:.6}/weather.jsonp?hourlysteps=24&dailysteps=7&lang=zh_CN", location.longitude, location.latitude);
-    let value = post_json(&agent, &format!("https://h5.caiyunapp.com/api/?ticket={ticket}"), json!({"url": target}))?;
+    let value = post_json(agent, &format!("https://h5.caiyunapp.com/api/?ticket={}", url_encode_component(ticket)), json!({"url": target}))?;
     parse_snapshot(&value, location)
 }
 
@@ -269,45 +555,70 @@ fn parse_snapshot(value: &Value, location: &Location) -> Result<Snapshot, String
     let epoch = value["server_time"].as_i64().ok_or("缺少天气更新时间")?;
     let offset = hours.iter().find_map(|h| h["datetime"].as_str().and_then(timestamp)).ok_or("预报时间无效")?.offset().to_owned();
     let now = DateTime::<Utc>::from_timestamp(epoch, 0).ok_or("更新时间无效")?.with_timezone(&offset);
+    let hour_skycons: std::collections::HashMap<i64, &str> = result["hourly"]["skycon"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| Some((timestamp(r["datetime"].as_str()?)?.timestamp(), r["value"].as_str()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut hour_rows: Vec<_> = hours
+        .iter()
+        .filter_map(|hour| {
+            let time = timestamp(hour["datetime"].as_str()?)?;
+            (time > now).then_some((time, hour))
+        })
+        .collect();
+    hour_rows.sort_by_key(|(time, _)| *time);
+    hour_rows.dedup_by_key(|(time, _)| *time);
     let mut hourly = vec![("现在".to_string(), temp, weather)];
-    for hour in hours {
-        let Some(text) = hour["datetime"].as_str() else { continue };
-        let Some(time) = timestamp(text) else { continue };
-        if time <= now { continue; }
-        let matching = result["hourly"]["skycon"].as_array().and_then(|rows| rows.iter().find(|r| r["datetime"].as_str() == Some(text)));
-        let skycon = matching.and_then(|r| r["value"].as_str()).unwrap_or("");
+    for (time, hour) in hour_rows.into_iter().take(4) {
+        let skycon = hour_skycons.get(&time.timestamp()).copied().unwrap_or("");
         hourly.push((format!("{}时", time.format("%H")), finite(&hour["value"]).ok_or("小时温度缺失")?, sky(skycon).0));
-        if hourly.len() == 5 { break; }
     }
+    let day_skycons: std::collections::HashMap<NaiveDate, &str> = result["daily"]["skycon"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| Some((date(r["date"].as_str()?)?, r["value"].as_str()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut day_rows: Vec<_> = day_temps
+        .iter()
+        .filter_map(|row| {
+            let day = date(row["date"].as_str()?)?;
+            (day >= now.date_naive()).then_some((day, row))
+        })
+        .collect();
+    day_rows.sort_by_key(|(day, _)| *day);
+    day_rows.dedup_by_key(|(day, _)| *day);
     let mut days = Vec::new();
-    for row in day_temps {
-        let Some(text) = row["date"].as_str() else { continue };
-        let Some(day) = date(text) else { continue };
-        if day < now.date_naive() { continue; }
+    for (day, row) in day_rows.into_iter().take(5) {
         let label = if day == now.date_naive() { "今天".to_string() } else {
             ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][day.weekday().num_days_from_monday() as usize].into()
         };
-        let matching = result["daily"]["skycon"].as_array().and_then(|rows| rows.iter().find(|r| r["date"].as_str() == Some(text)));
-        let (sky_weather, description) = sky(matching.and_then(|r| r["value"].as_str()).unwrap_or(""));
+        let (sky_weather, description) = sky(day_skycons.get(&day).copied().unwrap_or(""));
         let lo = finite(&row["min"]).ok_or("最低温度缺失")?;
         let hi = finite(&row["max"]).ok_or("最高温度缺失")?;
         if hi < lo { return Err("温度范围无效".into()); }
         days.push((label, sky_weather, description.to_string(), lo, hi));
-        if days.len() == 5 { break; }
     }
     let hourly: [_; 5] = hourly.try_into().map_err(|_| "逐小时预报不足五列")?;
     let days: [_; 5] = days.try_into().map_err(|_| "多日预报不足五天")?;
     let minutely = &result["minutely"];
-    let minute_values: Option<Vec<f32>> = minutely["precipitation_2h"].as_array().map(|rows| rows.iter().map(finite).collect()).flatten();
+    let minute_values: Option<Vec<f32>> = minutely["precipitation_2h"].as_array().and_then(|rows| rows.iter().map(finite).collect());
     let nowcast = if minutely["status"].as_str() == Some("ok") {
         minute_values.filter(|values| !values.is_empty() && values.iter().all(|v| *v >= 0.0)).map(|values| MinuteForecast {
-            values, epoch, step_seconds: 60, weather,
+            values, epoch, step_seconds: 60, per_step_mm: false, weather,
             future: result["hourly"]["skycon"].as_array().map(|rows| rows.iter().filter_map(|row| Some((timestamp(row["datetime"].as_str()?)?.timestamp(), sky(row["value"].as_str()?).0))).collect()).unwrap_or_default(),
             description: minutely["description"].as_str().unwrap_or("").into(),
         })
     } else { None };
     let mut snapshot = Snapshot {
         updated_at: epoch,
+        fetched_at: Utc::now().timestamp(),
         weather,
         location: location.clone(),
         description: result["minutely"]["description"].as_str().or_else(|| result["forecast_keypoint"].as_str()).unwrap_or("").into(),
@@ -333,7 +644,7 @@ mod tests {
         for (minutes, expected) in [(8,"8分钟"), (59,"59分钟"), (60,"1小时"), (80,"1小时20分钟"), (120,"2小时")] {
             assert_eq!(friendly_duration(minutes), expected);
         }
-        let mut forecast = MinuteForecast { values: vec![0.0; 120], epoch: 1000, step_seconds: 60, weather: Weather::Rain, future: vec![], description: "雨".into() };
+        let mut forecast = MinuteForecast { values: vec![0.0; 120], epoch: 1000, step_seconds: 60, per_step_mm: false, weather: Weather::Rain, future: vec![], description: "雨".into() };
         forecast.values[80..].fill(0.2);
         assert_eq!(forecast.notice_at(1000), "约1小时20分钟后下雨");
         assert_eq!(forecast.notice_at(1000+21*60), "约59分钟后下雨");
@@ -372,9 +683,20 @@ mod tests {
         let decoded: Settings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(decoded.location, settings.location);
         assert_eq!(decoded.refresh_minutes, 7);
-        assert!(!path.with_extension("json.tmp").exists());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn dpapi_secret_roundtrips_and_migrates_plaintext() {
+        let protected = protect_secret("qw_secret_key_123");
+        #[cfg(windows)]
+        {
+            assert!(protected.starts_with("dpapi:"));
+            assert_ne!(protected, "qw_secret_key_123");
+        }
+        assert_eq!(unprotect_secret(&protected), "qw_secret_key_123");
+        assert_eq!(unprotect_secret("legacy_plain_key"), "legacy_plain_key");
     }
 
     #[test]
@@ -418,7 +740,7 @@ mod tests {
 
     #[test]
     fn precipitation_notice_counts_down_and_expires() {
-        let mut forecast = MinuteForecast { values: vec![0.0; 120], epoch: 1000, step_seconds: 60, weather: Weather::Rain, future: vec![], description: String::new() };
+        let mut forecast = MinuteForecast { values: vec![0.0; 120], epoch: 1000, step_seconds: 60, per_step_mm: false, weather: Weather::Rain, future: vec![], description: String::new() };
         forecast.values[8..20].fill(0.2);
         assert_eq!(forecast.notice_at(1000), "约8分钟后下雨");
         assert_eq!(forecast.notice_at(1120), "约6分钟后下雨");
@@ -428,7 +750,7 @@ mod tests {
 
     #[test]
     fn snow_is_qualified_and_missing_minutely_is_not_reported_as_dry() {
-        let mut forecast = MinuteForecast { values: vec![0.0; 120], epoch: 1000, step_seconds: 60, weather: Weather::Snow, future: vec![], description: String::new() };
+        let mut forecast = MinuteForecast { values: vec![0.0; 120], epoch: 1000, step_seconds: 60, per_step_mm: false, weather: Weather::Snow, future: vec![], description: String::new() };
         forecast.values[12..].fill(0.2);
         assert_eq!(forecast.notice_at(1000), "约12分钟后可能下雪");
         assert_eq!(forecast.notice_at(1720), "正在下雪");

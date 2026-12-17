@@ -91,18 +91,22 @@ struct Record {
 #[derive(Default)]
 pub(crate) struct Engine {
     records: Vec<Record>,
+    dirty: bool,
 }
 impl Engine {
     pub(crate) fn load() -> Self {
         let path = crate::weather_data::settings_path().with_file_name("notification-history.json");
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 256 * 1024) {
-            if let Ok(raw) = std::fs::read(path) {
-                if let Ok(records) = serde_json::from_slice::<Vec<Record>>(&raw) {
-                    return Self {
-                        records: records.into_iter().rev().take(100).collect(),
-                    };
-                }
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 256 * 1024)
+            && let Ok(raw) = std::fs::read(path)
+            && let Ok(mut records) = serde_json::from_slice::<Vec<Record>>(&raw)
+        {
+            if records.len() > 100 {
+                records.drain(..records.len() - 100);
             }
+            return Self {
+                records,
+                dirty: false,
+            };
         }
         Self::default()
     }
@@ -126,64 +130,72 @@ impl Engine {
             || config.validate().is_err()
             || config.quiet_at(clock.hour())
             || !crate::weather_cache::valid(snapshot)
-            || !(-300..=3600).contains(&now.saturating_sub(snapshot.updated_at))
+            || !(-300..=3600).contains(&now.saturating_sub(snapshot.freshness_epoch()))
             || settings.location.as_ref() != Some(&snapshot.location)
         {
             return vec![];
         }
         let mut notices = vec![];
-        if let Some(forecast) = &snapshot.nowcast {
-            if let Some((weather, start, end)) = forecast.precipitation_event_at(now) {
-                let snow = weather == Weather::Snow;
-                if (snow && config.snow || !snow && config.rain)
-                    && start <= now + config.lead_minutes as i64 * 60
-                {
-                    let minutes = ((start - now).max(0) + 59) / 60;
-                    let condition = if snow { "可能下雪" } else { "下雨" };
-                    let title = if minutes == 0 {
-                        format!(
-                            "{} · 正在{}",
-                            snapshot.data.city,
-                            if snow { "下雪" } else { "下雨" }
-                        )
-                    } else {
-                        format!(
-                            "{} · 约{}后{condition}",
-                            snapshot.data.city,
-                            crate::weather_data::friendly_duration(minutes)
-                        )
-                    };
-                    notices.push(Notice {
-                        kind: if snow { "snow" } else { "rain" }.into(),
-                        title,
-                        body: format!(
-                            "{}。出门请关注天气变化；预报时间可能调整。",
-                            snapshot.notice()
-                        ),
-                        severity: 1,
-                        context: context.clone(),
-                        event_at: start,
-                        event_end: end,
-                    });
-                }
+        if let Some(forecast) = &snapshot.nowcast
+            && let Some((weather, start, end)) = forecast.precipitation_event_at(now)
+        {
+            let snow = weather == Weather::Snow;
+            if (snow && config.snow || !snow && config.rain)
+                && start <= now + config.lead_minutes as i64 * 60
+            {
+                let minutes = ((start - now).max(0) + 59) / 60;
+                let condition = if snow { "可能下雪" } else { "下雨" };
+                let title = if minutes == 0 {
+                    format!(
+                        "{} · 正在{}",
+                        snapshot.data.city,
+                        if snow { "下雪" } else { "下雨" }
+                    )
+                } else {
+                    format!(
+                        "{} · 约{}后{condition}",
+                        snapshot.data.city,
+                        crate::weather_data::friendly_duration(minutes)
+                    )
+                };
+                notices.push(Notice {
+                    kind: if snow { "snow" } else { "rain" }.into(),
+                    title,
+                    body: format!(
+                        "{}。出门请关注天气变化；预报时间可能调整。",
+                        snapshot.notice_at(now)
+                    ),
+                    severity: 1,
+                    context: context.clone(),
+                    event_at: start,
+                    event_end: end,
+                });
             }
         }
         if config.severe {
             let summary = &snapshot.data.summary;
-            let severity =
-                if summary.contains("暴雨") || summary.contains("暴雪") || summary.contains("冰雹")
-                {
-                    4
-                } else if snapshot.weather == Weather::Thunder {
-                    3
-                } else if summary.contains("大雨")
-                    || summary.contains("大雪")
-                    || summary.contains("大风")
-                {
-                    2
-                } else {
-                    0
-                };
+            let severity = if summary.contains("暴雨")
+                || summary.contains("暴雪")
+                || summary.contains("冰雹")
+                || summary.contains("台风")
+                || summary.contains("强沙尘暴")
+            {
+                4
+            } else if snapshot.weather == Weather::Thunder
+                || summary.contains("强阵雨")
+                || summary.contains("冻雨")
+                || summary.contains("沙尘暴")
+            {
+                3
+            } else if summary.contains("大雨")
+                || summary.contains("大雪")
+                || summary.contains("大风")
+                || summary.contains("强浓雾")
+            {
+                2
+            } else {
+                0
+            };
             if severity > 0 {
                 notices.push(Notice {
                     kind: "severe".into(),
@@ -200,7 +212,11 @@ impl Engine {
         }
         let minute = clock.hour() * 60 + clock.minute();
         let daily_start = config.daily_hour as u32 * 60 + config.daily_minute as u32;
-        if config.daily && minute >= daily_start && minute < daily_start + 60 {
+        let daily_elapsed = (minute + 1440 - daily_start) % 1440;
+        let same_day = chrono::DateTime::from_timestamp(snapshot.updated_at, 0)
+            .map(|t| t.with_timezone(&chrono::Local).date_naive() == clock.date_naive())
+            .unwrap_or(false);
+        if config.daily && daily_elapsed < 60 && same_day {
             notices.push(Notice {
                 kind: format!("daily-{}", clock.format("%F")),
                 title: format!("{} · 今日天气", snapshot.data.city),
@@ -209,7 +225,7 @@ impl Engine {
                     snapshot.data.days[0].2,
                     snapshot.data.lo,
                     snapshot.data.hi,
-                    snapshot.notice()
+                    snapshot.notice_at(now)
                 ),
                 severity: 1,
                 context,
@@ -217,7 +233,8 @@ impl Engine {
                 event_end: now + 86400,
             });
         }
-        notices
+        let mut dirty = false;
+        let filtered = notices
             .into_iter()
             .filter(|notice| {
                 !self.records.iter_mut().any(|record| {
@@ -225,6 +242,9 @@ impl Engine {
                         || record.kind != notice.kind
                         || record.severity < notice.severity
                     {
+                        return false;
+                    }
+                    if now < record.sent_at {
                         return false;
                     }
                     let age = now.saturating_sub(record.sent_at);
@@ -236,19 +256,24 @@ impl Engine {
                         let overlaps = notice.event_at <= record.event_end + 1200
                             && notice.event_end >= record.event_at - 1200
                             && age < 86400;
-                        if overlaps {
-                            record.event_end = record.event_end.max(notice.event_end);
+                        if overlaps && notice.event_end > record.event_end {
+                            record.event_end = notice.event_end;
+                            dirty = true;
                         }
                         age < 7200 || overlaps
                     }
                 })
             })
-            .collect()
+            .collect();
+        if dirty {
+            self.dirty = true;
+        }
+        filtered
     }
 
     pub(crate) fn delivered(&mut self, notice: &Notice, now: i64) -> Result<(), String> {
         self.records
-            .retain(|record| now.saturating_sub(record.sent_at) <= 7 * 86400);
+            .retain(|record| (0..=7 * 86400).contains(&now.saturating_sub(record.sent_at)));
         self.records.push(Record {
             kind: notice.kind.clone(),
             context: notice.context.clone(),
@@ -261,8 +286,18 @@ impl Engine {
         if self.records.len() > 100 {
             self.records.drain(..self.records.len() - 100);
         }
+        self.dirty = true;
+        self.persist_if_dirty()
+    }
+
+    pub(crate) fn persist_if_dirty(&mut self) -> Result<(), String> {
+        if !self.dirty {
+            return Ok(());
+        }
+        self.dirty = false;
         self.persist()
     }
+
     pub(crate) fn persist(&self) -> Result<(), String> {
         write_json(
             &crate::weather_data::settings_path().with_file_name("notification-history.json"),
@@ -272,11 +307,8 @@ impl Engine {
 }
 
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    std::fs::create_dir_all(path.parent().ok_or("保存路径无效")?).map_err(|e| e.to_string())?;
     let raw = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, raw).map_err(|e| e.to_string())?;
-    std::fs::rename(temporary, path).map_err(|e| e.to_string())
+    crate::weather_data::atomic_write(path, &raw)
 }
 
 fn escape(text: &str) -> String {
@@ -289,16 +321,18 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
 }
-fn toast_xml(title: &str, body: &str) -> String {
+fn toast_xml(title: &str, body: &str, attribution: &str) -> String {
     format!(
-        "<toast activationType=\"protocol\" launch=\"livecard-weather://show\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text><text placement=\"attribution\">LiveCard · 天气提醒</text></binding></visual><audio silent=\"true\"/></toast>",
+        "<toast activationType=\"protocol\" launch=\"livecard-weather://show\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text><text placement=\"attribution\">{}</text></binding></visual><audio silent=\"true\"/></toast>",
         escape(title),
-        escape(body)
+        escape(body),
+        escape(attribution)
     )
 }
 
 #[cfg(windows)]
 mod platform {
+    use std::sync::{OnceLock, mpsc};
     use windows::{
         Data::Xml::Dom::XmlDocument,
         UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager},
@@ -316,6 +350,15 @@ mod platform {
                 }
             }
         }
+    }
+
+    pub(crate) fn initialize_app_id() {
+        static INIT: OnceLock<()> = OnceLock::new();
+        INIT.get_or_init(|| unsafe {
+            let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(w!(
+                "RainReminder.LiveCard"
+            ));
+        });
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -363,6 +406,19 @@ mod platform {
         error.map_or(Ok(()), Err)
     }
 
+    fn programs_folder() -> Option<std::path::PathBuf> {
+        use windows::Win32::{
+            System::Com::CoTaskMemFree,
+            UI::Shell::{FOLDERID_Programs, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
+        };
+        unsafe {
+            let raw = SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None).ok()?;
+            let text = raw.to_string().ok();
+            CoTaskMemFree(Some(raw.0.cast()));
+            text.map(std::path::PathBuf::from)
+        }
+    }
+
     fn register_shortcut(exe: &str) -> windows::core::Result<()> {
         use windows::Win32::{
             Foundation::PROPERTYKEY,
@@ -370,22 +426,21 @@ mod platform {
                 CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile,
                 StructuredStorage::PROPVARIANT,
             },
-            UI::Shell::{
-                IShellLinkW, PropertiesSystem::IPropertyStore,
-                SetCurrentProcessExplicitAppUserModelID, ShellLink,
-            },
+            UI::Shell::{IShellLinkW, PropertiesSystem::IPropertyStore, ShellLink},
         };
         const APP_ID_PROPERTY: PROPERTYKEY = PROPERTYKEY {
             fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
             pid: 5,
         };
-        let shortcut = crate::weather_data::settings_path()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("Microsoft/Windows/Start Menu/Programs/LiveCard.lnk");
-        std::fs::create_dir_all(shortcut.parent().unwrap()).map_err(|error| {
+        let programs = programs_folder().unwrap_or_else(|| {
+            crate::weather_data::settings_path()
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.join("Microsoft\\Windows\\Start Menu\\Programs"))
+                .unwrap_or_else(std::env::temp_dir)
+        });
+        let shortcut = programs.join("LiveCard.lnk");
+        std::fs::create_dir_all(&programs).map_err(|error| {
             windows::core::Error::new(
                 windows::core::HRESULT(0x80004005u32 as i32),
                 error.to_string(),
@@ -394,10 +449,10 @@ mod platform {
         let exe_string = HSTRING::from(exe);
         let shortcut_string = HSTRING::from(shortcut.to_string_lossy().as_ref());
         unsafe {
-            SetCurrentProcessExplicitAppUserModelID(w!("RainReminder.LiveCard"))?;
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             link.SetPath(PCWSTR(exe_string.as_ptr()))?;
-            link.SetDescription(w!("LiveCard 桌面天气与雨雪提醒"))?;
+            link.SetArguments(w!("--manager"))?;
+            link.SetDescription(w!("LiveCard 桌面卡片与提醒"))?;
             link.SetIconLocation(PCWSTR(exe_string.as_ptr()), 0)?;
             let properties: IPropertyStore = link.cast()?;
             properties.SetValue(
@@ -411,39 +466,53 @@ mod platform {
         Ok(())
     }
 
-    pub(crate) fn send(title: &str, body: &str, tag: &str) -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let exe = exe.to_str().ok_or("通知启动路径无效")?;
-        if exe.contains('"') {
-            return Err("通知启动路径无效".into());
-        }
+    fn ensure_registered() -> Result<(), String> {
+        static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+        REGISTERED
+            .get_or_init(|| {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let exe = exe.to_str().ok_or("通知启动路径无效")?;
+                if exe.contains('"') {
+                    return Err("通知启动路径无效".into());
+                }
+                register_shortcut(exe).map_err(|e| format!("注册通知快捷方式失败：{e}"))?;
+                let icon =
+                    crate::weather_data::settings_path().with_file_name("notification-icon.png");
+                let _ = std::fs::create_dir_all(icon.parent().ok_or("通知图标路径无效")?);
+                let _ = std::fs::write(&icon, include_bytes!("../assets/app.png"));
+                register(
+                    "Software\\Classes\\AppUserModelId\\RainReminder.LiveCard",
+                    &[
+                        ("DisplayName", "LiveCard".into()),
+                        ("IconUri", icon.to_string_lossy().into_owned()),
+                    ],
+                )?;
+                register(
+                    "Software\\Classes\\livecard-weather",
+                    &[
+                        ("", "URL:LiveCard".into()),
+                        ("URL Protocol", String::new()),
+                    ],
+                )?;
+                register(
+                    "Software\\Classes\\livecard-weather\\shell\\open\\command",
+                    &[("", format!("\"{exe}\" --show"))],
+                )?;
+                Ok(())
+            })
+            .clone()
+    }
+
+    pub(crate) fn send_grouped(
+        title: &str,
+        body: &str,
+        tag: &str,
+        group: &str,
+        attribution: &str,
+    ) -> Result<(), String> {
+        initialize_app_id();
         let _apartment = Apartment(unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_ok());
-        register_shortcut(exe).map_err(|e| format!("注册通知快捷方式失败：{e}"))?;
-        let icon = crate::weather_data::settings_path().with_file_name("notification-icon.png");
-        if !icon.exists() {
-            std::fs::create_dir_all(icon.parent().ok_or("通知图标路径无效")?)
-                .map_err(|e| e.to_string())?;
-            std::fs::write(&icon, include_bytes!("../assets/icons/sunny.png"))
-                .map_err(|e| e.to_string())?;
-        }
-        register(
-            "Software\\Classes\\AppUserModelId\\RainReminder.LiveCard",
-            &[
-                ("DisplayName", "LiveCard 天气卡片".into()),
-                ("IconUri", icon.to_string_lossy().into_owned()),
-            ],
-        )?;
-        register(
-            "Software\\Classes\\livecard-weather",
-            &[
-                ("", "URL:LiveCard Weather".into()),
-                ("URL Protocol", String::new()),
-            ],
-        )?;
-        register(
-            "Software\\Classes\\livecard-weather\\shell\\open\\command",
-            &[("", format!("\"{exe}\" --show"))],
-        )?;
+        ensure_registered()?;
         let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
             "RainReminder.LiveCard",
         ))
@@ -455,28 +524,97 @@ mod platform {
             Err(error) if error.code().0 as u32 != 0x80070490 => {
                 return Err(format!("读取通知设置失败：{error}"));
             }
-            _ => {} // 首次通知尚未进入 Windows 通知数据库时，Setting 可返回元素不存在。
+            _ => {}
         }
         let xml = XmlDocument::new().map_err(|e| e.to_string())?;
-        xml.LoadXml(&HSTRING::from(super::toast_xml(title, body)))
+        xml.LoadXml(&HSTRING::from(super::toast_xml(title, body, attribution)))
             .map_err(|e| format!("创建通知内容失败：{e}"))?;
         let toast = ToastNotification::CreateToastNotification(&xml).map_err(|e| e.to_string())?;
         toast
             .SetTag(&HSTRING::from(tag.chars().take(16).collect::<String>()))
             .map_err(|e| e.to_string())?;
         toast
-            .SetGroup(&HSTRING::from("weather"))
+            .SetGroup(&HSTRING::from(group.chars().take(16).collect::<String>()))
             .map_err(|e| e.to_string())?;
         notifier
             .Show(&toast)
             .map_err(|e| format!("发送系统通知失败：{e}"))
     }
+
+    pub(crate) fn send(title: &str, body: &str, tag: &str) -> Result<(), String> {
+        send_grouped(title, body, tag, "weather", "LiveCard · 天气提醒")
+    }
+
+    struct Job {
+        title: String,
+        body: String,
+        tag: String,
+        group: String,
+        attribution: String,
+    }
+
+    pub(crate) fn send_async(
+        title: String,
+        body: String,
+        tag: String,
+        group: &str,
+        attribution: &str,
+    ) {
+        static SENDER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+        let sender = SENDER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            let _ = std::thread::Builder::new()
+                .name("livecard-notify".into())
+                .spawn(move || {
+                    for job in rx {
+                        if let Err(err) = send_grouped(
+                            &job.title,
+                            &job.body,
+                            &job.tag,
+                            &job.group,
+                            &job.attribution,
+                        ) {
+                            eprintln!("[notifications] {err}");
+                        }
+                    }
+                });
+            tx
+        });
+        let _ = sender.send(Job {
+            title,
+            body,
+            tag,
+            group: group.into(),
+            attribution: attribution.into(),
+        });
+    }
 }
 #[cfg(windows)]
-pub(crate) use platform::send;
+pub(crate) use platform::{initialize_app_id, send, send_async};
+#[cfg(not(windows))]
+pub(crate) fn initialize_app_id() {}
 #[cfg(not(windows))]
 pub(crate) fn send(_title: &str, _body: &str, _tag: &str) -> Result<(), String> {
     Err("系统通知当前仅支持 Windows".into())
+}
+#[cfg(not(windows))]
+pub(crate) fn send_grouped(
+    _title: &str,
+    _body: &str,
+    _tag: &str,
+    _group: &str,
+    _attribution: &str,
+) -> Result<(), String> {
+    Err("系统通知当前仅支持 Windows".into())
+}
+#[cfg(not(windows))]
+pub(crate) fn send_async(
+    _title: String,
+    _body: String,
+    _tag: String,
+    _group: &str,
+    _attribution: &str,
+) {
 }
 
 #[cfg(test)]
@@ -516,6 +654,7 @@ mod tests {
         };
         let snapshot = Snapshot {
             updated_at: now,
+            fetched_at: now,
             weather: Weather::Rain,
             location: settings.location.clone().unwrap(),
             description: String::new(),
@@ -523,6 +662,7 @@ mod tests {
             nowcast: Some(MinuteForecast {
                 epoch: now,
                 step_seconds: 60,
+                per_step_mm: false,
                 values: (0..120)
                     .map(|i| if (10..30).contains(&i) { 0.2 } else { 0.0 })
                     .collect(),
@@ -609,6 +749,7 @@ mod tests {
         );
         let mut restored = Engine {
             records: serde_json::from_slice(&serde_json::to_vec(&engine.records).unwrap()).unwrap(),
+            dirty: false,
         };
         assert!(
             restored
@@ -639,7 +780,7 @@ mod tests {
     }
     #[test]
     fn notification_text_is_xml_escaped() {
-        let xml = toast_xml("<家&公司>", "\"天气\"\u{0}");
+        let xml = toast_xml("<家&公司>", "\"天气\"\u{0}", "LiveCard · 天气提醒");
         assert!(xml.contains("&lt;家&amp;公司&gt;"));
         assert!(xml.contains("&quot;天气&quot;"));
         assert!(!xml.contains('\0'));

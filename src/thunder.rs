@@ -46,7 +46,7 @@ impl ThunderEffect {
         for i in 0..8 {
             let next = [
                 (origin + (rnd() - 0.5) * 36.0).clamp(234.0, 286.0),
-                12.0 + i as f32 * 18.0 + rnd() * 7.0,
+                (10.0 + i as f32 * 14.0 + rnd() * 5.0).min(120.0),
             ];
             self.segments.push(BoltSegment { from: point, to: next, width: 1.0 });
             points.push(next);
@@ -55,7 +55,10 @@ impl ThunderEffect {
         for (index, direction) in [(3, -1.0), (5, 1.0)] {
             let mut point = points[index];
             for _ in 0..3 {
-                let next = [(point[0] + direction * (8.0 + rnd() * 14.0)).clamp(230.0, 292.0), point[1] + 8.0 + rnd() * 12.0];
+                let next = [
+                    (point[0] + direction * (8.0 + rnd() * 14.0)).clamp(230.0, 292.0),
+                    (point[1] + 6.0 + rnd() * 9.0).min(124.0),
+                ];
                 self.segments.push(BoltSegment { from: point, to: next, width: 0.55 });
                 point = next;
             }
@@ -63,6 +66,7 @@ impl ThunderEffect {
     }
 
     pub(crate) fn collect(&self, out: &mut Vec<(&'static str, SpriteInstance)>) {
+        if !cfg!(test) && !crate::ui_feedback::motion_allowed() { return; }
         let intensity = self.intensity();
         if intensity <= 0.0 { return; }
         out.push(("lightning_0_sky", SpriteInstance {

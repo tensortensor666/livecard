@@ -10,6 +10,7 @@ fn white(alpha: u8) -> Color32 {
     Color32::from_white_alpha(alpha)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fitted_text(
     p: &Painter,
     position: egui::Pos2,
@@ -108,8 +109,27 @@ pub(crate) fn notice_rect() -> Rect {
     Rect::from_min_size(pos2(24.0, 160.0), vec2(432.0, 35.0))
 }
 
-pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) -> bool {
-    let mut open_details = false;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CardAction {
+    pub open_details: bool,
+    pub retry: bool,
+}
+
+pub(crate) fn interactive_rect(data: &CardData, position: egui::Pos2) -> bool {
+    if notice_rect().contains(position) {
+        return true;
+    }
+    if status_kind(&data.status) == StatusKind::Failed
+        && Rect::from_min_max(pos2(22.0, 506.0), pos2(335.0, 539.0)).contains(position)
+    {
+        return true;
+    }
+    !data.source.is_empty()
+        && Rect::from_min_max(pos2(344.0, 506.0), pos2(463.0, 539.0)).contains(position)
+}
+
+pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) -> CardAction {
+    let mut action = CardAction::default();
     egui::Area::new(egui::Id::unique("weather-ui"))
         .fixed_pos(pos2(0.0, 0.0))
         .movable(false)
@@ -161,17 +181,17 @@ pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) -> b
                 19.0,
                 false,
                 255,
-                160.0,
+                148.0,
             );
             text(
-                164.0,
+                182.0,
                 132.0,
                 Align2::LEFT_TOP,
                 &format!("{} / {}", temperature(data.hi), temperature(data.lo)),
                 17.0,
                 false,
                 220,
-                160.0,
+                156.0,
             );
 
             let notice = data
@@ -179,7 +199,8 @@ pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) -> b
                 .strip_prefix("演示：")
                 .unwrap_or(&data.notice)
                 .trim();
-            let quiet = notice.contains("暂无")
+            let quiet = notice.is_empty()
+                || notice.contains("暂无")
                 || notice.contains("待")
                 || notice.contains("不可用")
                 || notice.contains("未开启")
@@ -200,18 +221,18 @@ pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) -> b
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text("查看降水趋势");
-            open_details = response.clicked();
+            action.open_details = response.clicked();
             p.rect(
                 notice_rect,
                 11.0,
-                Color32::from_white_alpha(if response.hovered() {
-                    22
+                Color32::from_black_alpha(if response.hovered() {
+                    44
                 } else if quiet {
-                    7
+                    26
                 } else {
-                    14
+                    36
                 }),
-                Stroke::NONE,
+                Stroke::new(1.0, white(if response.hovered() { 45 } else { 22 })),
                 egui::StrokeKind::Inside,
             );
             let icon_center = pos2(44.0, 177.5);
@@ -315,31 +336,32 @@ pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) -> b
                     16.0,
                     false,
                     215,
-                    92.0,
+                    82.0,
                 );
                 text(
-                    267.0,
+                    269.0,
                     y,
                     Align2::RIGHT_TOP,
                     &temperature(*lo),
                     18.0,
                     false,
                     205,
-                    54.0,
+                    50.0,
                 );
                 if lo.is_finite() && hi.is_finite() {
                     let bx = 283.0;
                     let bw = 110.0;
                     let start = bx + (lo - all_lo) / span * bw;
-                    let end = bx + (hi - all_lo) / span * bw;
+                    let end = (bx + (hi - all_lo) / span * bw).max(start + 6.0).min(bx + bw);
                     p.rect_filled(
                         Rect::from_min_size(pos2(bx, y + 10.0), vec2(bw, 4.0)),
                         2.0,
                         white(28),
                     );
-                    p.line_segment(
-                        [pos2(start, y + 12.0), pos2(end, y + 12.0)],
-                        Stroke::new(4.0, Color32::from_rgba_unmultiplied(255, 207, 136, 165)),
+                    p.rect_filled(
+                        Rect::from_min_max(pos2(start, y + 10.0), pos2(end, y + 14.0)),
+                        2.0,
+                        Color32::from_rgba_unmultiplied(255, 207, 136, 185),
                     );
                 }
                 text(
@@ -387,12 +409,26 @@ pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) -> b
                 status_color,
                 if data.source.is_empty() { 402.0 } else { 294.0 },
             );
-            ui.interact(
-                Rect::from_min_max(pos2(22.0, 506.0), pos2(335.0, 539.0)),
+            let status_max_x = if data.source.is_empty() { 456.0 } else { 335.0 };
+            let status_resp = ui.interact(
+                Rect::from_min_max(pos2(22.0, 506.0), pos2(status_max_x, 539.0)),
                 ui.scope_id().with("weather-status"),
-                egui::Sense::hover(),
-            )
-            .on_hover_text(&data.status);
+                if kind == StatusKind::Failed {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                },
+            );
+            if kind == StatusKind::Failed {
+                let status_resp = status_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{}（点击重试）", data.status));
+                if status_resp.clicked() {
+                    action.retry = true;
+                }
+            } else {
+                status_resp.on_hover_text(&data.status);
+            }
             if !data.source.is_empty() {
                 text(
                     456.0,
@@ -404,24 +440,30 @@ pub(crate) fn show(ctx: &egui::Context, _weather: Weather, data: &CardData) -> b
                     175,
                     112.0,
                 );
-                ui.interact(
-                    Rect::from_min_max(pos2(344.0, 506.0), pos2(463.0, 539.0)),
-                    ui.scope_id().with("weather-attribution"),
-                    egui::Sense::hover(),
-                )
-                .on_hover_ui(|ui| {
-                    ui.label(&data.source);
-                    for attribution in &data.attributions {
-                        if attribution.starts_with("https://") {
-                            ui.hyperlink(attribution);
-                        } else {
-                            ui.label(attribution);
+                let attr_resp = ui
+                    .interact(
+                        Rect::from_min_max(pos2(344.0, 506.0), pos2(463.0, 539.0)),
+                        ui.scope_id().with("weather-attribution"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("点击查看数据来源");
+                egui::Popup::from_toggle_button_response(&attr_resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .width(260.0)
+                    .show(|ui| {
+                        ui.label(&data.source);
+                        for attribution in &data.attributions {
+                            if attribution.starts_with("https://") {
+                                ui.hyperlink(attribution);
+                            } else {
+                                ui.label(attribution);
+                            }
                         }
-                    }
-                });
+                    });
             }
         });
-    open_details
+    action
 }
 
 #[cfg(test)]
@@ -454,9 +496,11 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |root| {
-                clicked |= show(root, Weather::Rain, &data);
+            let mut output = ctx.run_ui(input, |root| {
+                clicked |= show(root, Weather::Rain, &data).open_details;
             });
+            // 此测试只验证指针交互，无 GPU 渲染器，显式丢弃纹理更新。
+            output.textures_delta.clear();
         }
         assert!(clicked, "降水提醒条未响应真实指针按下和释放事件");
     }

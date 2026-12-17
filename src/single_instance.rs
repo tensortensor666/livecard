@@ -73,16 +73,19 @@ mod platform {
         }
 
         pub(crate) fn listen(&mut self, proxy: winit::event_loop::EventLoopProxy<crate::AppEvent>) {
+            if self.thread.is_some() {
+                return;
+            }
             let event = self.event.0 as usize;
             let stop = self.stop.clone();
             self.thread = Some(std::thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
-                    if unsafe { WaitForSingleObject(event as HANDLE, 250) } == 0
+                    // 使用无限等待，Drop 时通过 SetEvent 唤醒退出，避免空闲 4Hz 轮询。
+                    if unsafe { WaitForSingleObject(event as HANDLE, u32::MAX) } == 0
                         && !stop.load(Ordering::Acquire)
+                        && proxy.send_event(crate::AppEvent::Show).is_err()
                     {
-                        if proxy.send_event(crate::AppEvent::Show).is_err() {
-                            break;
-                        }
+                        break;
                     }
                 }
             }));

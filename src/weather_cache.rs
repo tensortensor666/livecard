@@ -69,12 +69,16 @@ fn load_at(settings: &Settings, path: &Path, now: i64) -> Option<Snapshot> {
     let timestamp =
         chrono::DateTime::from_timestamp(snapshot.updated_at, 0)?.with_timezone(&chrono::Local);
     snapshot.data.status = format!("缓存 · {} 更新", timestamp.format("%m-%d %H:%M"));
-    if timestamp.date_naive()
-        != chrono::DateTime::from_timestamp(now, 0)?
-            .with_timezone(&chrono::Local)
-            .date_naive()
-    {
+    let current_local = chrono::DateTime::from_timestamp(now, 0)?.with_timezone(&chrono::Local);
+    if timestamp.date_naive() != current_local.date_naive() {
         snapshot.data.days[0].0 = "上次".into();
+        for row in snapshot.data.hourly.iter_mut().skip(1) {
+            row.0 = "--".into();
+        }
+    } else if now.saturating_sub(snapshot.updated_at) > 3600 {
+        for row in snapshot.data.hourly.iter_mut().skip(1) {
+            row.0 = "--".into();
+        }
     }
     // 离线缓存只用于展示，不延续旧的精确降水提醒。
     snapshot.nowcast = None;
@@ -122,6 +126,7 @@ mod tests {
         };
         let snapshot = Snapshot {
             updated_at: 1000,
+            fetched_at: 1000,
             weather: Weather::Sunny,
             location: settings.location.clone().unwrap(),
             description: String::new(),

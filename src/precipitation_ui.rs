@@ -4,7 +4,7 @@ use crate::{
 };
 use egui::{Align2, Color32, FontId, Rect, RichText, Stroke, pos2, vec2};
 
-use crate::window_theme::{ACCENT, INK, LINE, MUTED};
+use crate::window_theme::palette;
 
 pub(crate) struct Details {
     pub city: String,
@@ -46,6 +46,7 @@ impl Details {
                     values,
                     epoch: now,
                     step_seconds: 60,
+                    per_step_mm: false,
                     weather: if snow { Weather::Snow } else { Weather::Rain },
                     future: vec![],
                     description: if snow { "雪" } else { "雨" }.into(),
@@ -54,15 +55,18 @@ impl Details {
                 demo: true,
             };
         }
-        let fresh =
-            snapshot.is_some_and(|s| (-300..=3600).contains(&now.saturating_sub(s.updated_at)));
+        let fresh = snapshot.is_some_and(|s| {
+            (-300..=3600).contains(&now.saturating_sub(s.freshness_epoch()))
+        });
         Self {
             city: data.city.clone(),
             summary: data.summary.clone(),
-            source: if data.source.is_empty() {
+            source: if !data.source.is_empty() {
+                data.source.clone()
+            } else if snapshot.is_some() {
                 "彩云天气".into()
             } else {
-                data.source.clone()
+                "等待天气数据".into()
             },
             updated_at: snapshot.map(|s| s.updated_at),
             forecast: if fresh {
@@ -84,7 +88,7 @@ impl Details {
         if !matches!(forecast.step_seconds, 60 | 300)
             || forecast.values.is_empty()
             || forecast.values.iter().any(|v| !v.is_finite() || *v < 0.0)
-            || now < forecast.epoch
+            || forecast.epoch - now > 360
         {
             return None;
         }
@@ -95,8 +99,9 @@ impl Details {
             return None;
         }
         let end = end.min(now + 7200);
-        let index = ((now - forecast.epoch) / forecast.step_seconds) as usize;
-        let converted = self.source == "和风天气";
+        let index = ((now - forecast.epoch).max(0) / forecast.step_seconds) as usize;
+        let converted = forecast.per_step_mm
+            || (forecast.step_seconds == 300 && self.source == "和风天气");
         let multiplier = if converted {
             3600.0 / forecast.step_seconds as f32
         } else {
@@ -141,14 +146,10 @@ fn time_label(timestamp: i64) -> String {
 }
 
 fn surface(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(crate::window_theme::GROUP)
-        .corner_radius(12)
-        .inner_margin(14.0)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            contents(ui);
-        });
+    crate::window_theme::surface_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        contents(ui);
+    });
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -214,48 +215,57 @@ fn time_summary(details: &Details, now: i64) -> TimeSummary {
 fn time_tile(ui: &mut egui::Ui, label: &str, value: &str, note: &str) {
     surface(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
-        ui.label(RichText::new(label).size(11.0).color(MUTED));
-        ui.label(RichText::new(value).size(23.0).color(INK));
-        ui.label(RichText::new(note).size(11.0).color(MUTED));
+        ui.label(RichText::new(label).size(11.0).color(palette().muted));
+        ui.label(
+            RichText::new(value)
+                .size(23.0)
+                .strong()
+                .color(palette().ink),
+        );
+        ui.label(RichText::new(note).size(11.0).color(palette().muted));
     });
 }
 
 pub(crate) fn draw(root: &mut egui::Ui, details: &Details, now: i64) -> bool {
     crate::window_theme::background(root);
     let mut close = false;
+    let notice = details.notice(now);
+    let series = details.series(now);
+    static VERIFY_INFO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let verify_info = *VERIFY_INFO.get_or_init(|| {
+        std::env::args().any(|arg| arg == "--verify-precipitation-info")
+    });
     egui::Panel::bottom("precipitation-footer")
         .exact_size(44.0)
         .show_separator_line(false)
         .frame(
             egui::Frame::new()
-                .fill(crate::window_theme::NAV)
+                .fill(palette().nav)
                 .inner_margin(egui::Margin::symmetric(24, 7)),
         )
         .show(root, |ui| {
             ui.horizontal(|ui| {
                 let updated = if details.demo {
                     "模拟天气 · 演示数据".into()
+                } else if let Some(at) = details.updated_at {
+                    format!("{} 更新", time_label(at))
                 } else {
-                    format!(
-                        "{} 更新",
-                        details
-                            .updated_at
-                            .map(time_label)
-                            .unwrap_or_else(|| "等待天气数据".into())
-                    )
+                    "等待天气数据".into()
                 };
-                ui.label(RichText::new(updated).size(11.0).color(MUTED));
+                ui.label(RichText::new(updated).size(11.0).color(palette().muted));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.button("关闭").clicked();
-                    let response = ui.button(RichText::new("数据说明").color(ACCENT));
-                    let popup = egui::Popup::from_toggle_button_response(&response).width(320.0);
-                    let popup = if std::env::args().any(|arg| arg == "--verify-precipitation-info") { popup.open(true) } else { popup };
+                    let response = ui.button(RichText::new("数据说明").color(palette().accent));
+                    let popup = egui::Popup::from_toggle_button_response(&response)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .width(320.0);
+                    let popup = if verify_info { popup.open(true) } else { popup };
                     popup.show(|ui| {
-                        ui.label(RichText::new(&details.source).size(13.0).color(INK));
-                        if let Some(series) = details.series(now) {
-                            ui.label(RichText::new(if series.converted { "和风天气每5分钟累计降水换算为 mm/h；曲线保持原始5分钟粒度。" } else if details.demo { "模拟天气演示曲线，不能用于实际天气判断。" } else { "彩云天气按原始降水强度 mm/h 展示，保留原始时间粒度。" }).size(12.0).color(MUTED));
-                        } else { ui.label(RichText::new("分钟预报未开启、过期或暂不可用时，无法判断准确降水时间，不据此声称没有降水。").size(12.0).color(MUTED)); }
-                        ui.label(RichText::new("只绘制有效覆盖范围，不外推缺失数据；降雪以“可能”表述，实际天气以当地观测为准。查看详情不会增加接口请求。").size(12.0).color(MUTED));
+                        ui.label(RichText::new(&details.source).size(13.0).color(palette().ink));
+                        if let Some(series) = &series {
+                            ui.label(RichText::new(if series.converted { "和风天气每5分钟累计降水换算为 mm/h；曲线保持原始5分钟粒度。" } else if details.demo { "模拟天气演示曲线，不能用于实际天气判断。" } else { "彩云天气按原始降水强度 mm/h 展示，保留原始时间粒度。" }).size(12.0).color(palette().muted));
+                        } else { ui.label(RichText::new("分钟预报未开启、过期或暂不可用时，无法判断准确降水时间，不据此声称没有降水。").size(12.0).color(palette().muted)); }
+                        ui.label(RichText::new("只绘制有效覆盖范围，不外推缺失数据；降雪以“可能”表述，实际天气以当地观测为准。查看详情不会增加接口请求。").size(12.0).color(palette().muted));
                     });
                 });
             });
@@ -272,11 +282,11 @@ pub(crate) fn draw(root: &mut egui::Ui, details: &Details, now: i64) -> bool {
                 ui.label(
                     RichText::new(format!("{} · {}", details.city, details.summary))
                         .size(12.0)
-                        .color(MUTED),
+                        .color(palette().muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     egui::Frame::new()
-                        .fill(crate::window_theme::GROUP)
+                        .fill(palette().group)
                         .corner_radius(5)
                         .inner_margin(egui::Margin::symmetric(7, 3))
                         .show(ui, |ui| {
@@ -287,26 +297,53 @@ pub(crate) fn draw(root: &mut egui::Ui, details: &Details, now: i64) -> bool {
                                     &details.source
                                 })
                                 .size(10.0)
-                                .color(MUTED),
+                                .color(palette().muted),
                             );
                         });
                 });
             });
-            ui.label(RichText::new("未来两小时").size(20.0).color(INK));
+            ui.label(
+                RichText::new("未来两小时")
+                    .size(24.0)
+                    .strong()
+                    .color(palette().ink),
+            );
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let (rect, _) =
                             ui.allocate_exact_size(vec2(44.0, 52.0), egui::Sense::hover());
-                        crate::window_theme::rain_icon(
-                            ui.painter(),
-                            rect.center(),
-                            details.notice(now).contains('雪'),
-                        );
+                        let quiet = notice.contains("暂无")
+                            || notice.contains("待")
+                            || notice.contains("不可用")
+                            || notice.contains("未开启");
+                        if quiet {
+                            let p = ui.painter();
+                            let c = rect.center();
+                            p.rect_filled(Rect::from_center_size(c, vec2(44.0, 44.0)), 13.0, palette().selected);
+                            p.circle_stroke(c, 9.0, Stroke::new(1.6, palette().accent));
+                            if notice.contains("暂无") {
+                                p.line_segment([c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.0)], Stroke::new(1.8, palette().accent));
+                                p.line_segment([c + vec2(-1.0, 3.0), c + vec2(4.5, -3.5)], Stroke::new(1.8, palette().accent));
+                            } else {
+                                p.line_segment([c, c + vec2(0.0, -5.0)], Stroke::new(1.6, palette().accent));
+                                p.line_segment([c, c + vec2(3.5, 2.0)], Stroke::new(1.6, palette().accent));
+                            }
+                        } else {
+                            crate::window_theme::rain_icon(
+                                ui.painter(),
+                                rect.center(),
+                                notice.contains('雪'),
+                            );
+                        }
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            ui.label(RichText::new(details.notice(now)).size(23.0).color(INK));
+                            ui.label(
+                                RichText::new(&notice)
+                                    .size(23.0)
+                                    .color(palette().ink),
+                            );
                             ui.label(
                                 RichText::new(if details.demo {
                                     "演示趋势，不用于实际提醒"
@@ -314,14 +351,17 @@ pub(crate) fn draw(root: &mut egui::Ui, details: &Details, now: i64) -> bool {
                                     "降水时间可能随天气变化"
                                 })
                                 .size(11.0)
-                                .color(MUTED),
+                                .color(palette().muted),
                             );
                         });
                     });
-                    let series = details.series(now);
                     surface(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("降水强度 · mm/h").size(11.0).color(MUTED));
+                            ui.label(
+                                RichText::new("降水强度 · mm/h")
+                                    .size(11.0)
+                                    .color(palette().muted),
+                            );
                             if let Some(series) = &series {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -332,7 +372,7 @@ pub(crate) fn draw(root: &mut egui::Ui, details: &Details, now: i64) -> bool {
                                                 series.step_minutes
                                             ))
                                             .size(11.0)
-                                            .color(MUTED),
+                                            .color(palette().muted),
                                         );
                                     },
                                 );
@@ -350,7 +390,7 @@ pub(crate) fn draw(root: &mut egui::Ui, details: &Details, now: i64) -> bool {
                                 Align2::CENTER_CENTER,
                                 "暂无有效降水数据",
                                 FontId::proportional(15.0),
-                                MUTED,
+                                palette().muted,
                             );
                         }
                     });
@@ -368,7 +408,7 @@ pub(crate) fn draw(root: &mut egui::Ui, details: &Details, now: i64) -> bool {
                             )
                         })
                         .unwrap_or_else(|| "请刷新或检查天气服务".into());
-                    ui.label(RichText::new(coverage).size(11.0).color(MUTED));
+                    ui.label(RichText::new(coverage).size(11.0).color(palette().muted));
                 });
         });
     close
@@ -377,7 +417,7 @@ pub(crate) fn draw(root: &mut egui::Ui, details: &Details, now: i64) -> bool {
 fn draw_chart(ui: &mut egui::Ui, series: &Series) {
     let (outer, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 150.0), egui::Sense::hover());
-    let plot = Rect::from_min_max(outer.min + vec2(38.0, 18.0), outer.max - vec2(10.0, 35.0));
+    let plot = Rect::from_min_max(outer.min + vec2(46.0, 18.0), outer.max - vec2(10.0, 35.0));
     let maximum = series
         .samples
         .iter()
@@ -389,14 +429,14 @@ fn draw_chart(ui: &mut egui::Ui, series: &Series) {
         let y = plot.bottom() - fraction * plot.height();
         painter.line_segment(
             [pos2(plot.left(), y), pos2(plot.right(), y)],
-            Stroke::new(1.0, LINE),
+            Stroke::new(1.0, palette().line),
         );
         painter.text(
             pos2(plot.left() - 8.0, y),
             Align2::RIGHT_CENTER,
             format!("{:.1}", fraction * maximum),
             FontId::proportional(11.0),
-            MUTED,
+            palette().muted,
         );
     }
     for minute in [0.0, 60.0, 120.0] {
@@ -422,7 +462,7 @@ fn draw_chart(ui: &mut egui::Ui, series: &Series) {
             align,
             label,
             FontId::proportional(12.0),
-            MUTED,
+            palette().muted,
         );
     }
     let points: Vec<_> = series
@@ -447,10 +487,13 @@ fn draw_chart(ui: &mut egui::Ui, series: &Series) {
         painter.rect_filled(
             Rect::from_min_max(from, to),
             0.0,
-            ACCENT.gamma_multiply(0.18),
+            palette().accent.gamma_multiply(0.18),
         );
     }
-    painter.add(egui::Shape::line(points, Stroke::new(2.0, ACCENT)));
+    painter.add(egui::Shape::line(
+        points,
+        Stroke::new(2.0, palette().accent),
+    ));
     if series.minutes < 120.0 {
         let missing = Rect::from_min_max(
             pos2(
@@ -459,14 +502,14 @@ fn draw_chart(ui: &mut egui::Ui, series: &Series) {
             ),
             plot.max,
         );
-        painter.rect_filled(missing, 0.0, Color32::from_black_alpha(32));
+        painter.rect_filled(missing, 0.0, palette().line.gamma_multiply(0.35));
         if missing.width() > 75.0 {
             painter.text(
                 missing.center(),
                 Align2::CENTER_CENTER,
                 "暂无数据",
                 FontId::proportional(11.0),
-                MUTED,
+                palette().muted,
             );
         }
     }
@@ -480,13 +523,15 @@ fn draw_chart(ui: &mut egui::Ui, series: &Series) {
             if let Some(sample) = sample {
                 painter.line_segment(
                     [pos2(pointer.x, plot.top()), pos2(pointer.x, plot.bottom())],
-                    Stroke::new(1.0, Color32::from_white_alpha(100)),
+                    Stroke::new(1.0, palette().line),
                 );
-                response.on_hover_text(format!(
-                    "约{}后 · {:.2} mm/h",
-                    friendly_duration(minute.ceil() as i64),
-                    sample[0].1
-                ));
+                let mins = minute.ceil() as i64;
+                let when = if mins <= 0 {
+                    "现在".into()
+                } else {
+                    format!("约{}后", friendly_duration(mins))
+                };
+                response.on_hover_text(format!("{when} · {:.2} mm/h", sample[0].1));
             }
         }
     }
@@ -525,7 +570,9 @@ mod tests {
         assert_eq!(series.minutes, 59.0);
         assert_eq!(series.samples[1].0, 4.0);
         assert!(details.series(4600).is_none());
-        assert!(details.series(999).is_none());
+        assert!(details.series(1000 - 400).is_none());
+        // 轻微时钟偏差（如 5 秒）仍正常输出曲线，避免闪烁“待生效”
+        assert!(details.series(995).is_some());
         details.source = "彩云天气".into();
         assert_eq!(details.series(1060).unwrap().samples[0].1, 0.5);
         details.forecast.as_mut().unwrap().values[0] = f32::NAN;

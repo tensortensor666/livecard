@@ -5,6 +5,7 @@
 # Runtime logs and generated verification screenshots
 *.log
 /verified-*.png
+/verified-*.wav
 
 # Local configuration and credentials
 /config.json

@@ -3,14 +3,14 @@ use std::{num::NonZeroIsize, ptr};
 use serde::{Deserialize, Serialize};
 use winit::{dpi::PhysicalPosition, raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle}, window::Window};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, POINT, RECT, SIZE},
+    Foundation::{GetLastError, HWND, LPARAM, POINT, RECT, SIZE, SetLastError},
     Graphics::Gdi::{ScreenToClient, CreateCompatibleDC, CreateDIBSection, DeleteDC,
         DeleteObject, SelectObject, GetDC, ReleaseDC, GetPixel, HDC, HBITMAP, HGDIOBJ, BITMAPINFO, BITMAPINFOHEADER,
         BI_RGB, DIB_RGB_COLORS, BLENDFUNCTION, AC_SRC_OVER, AC_SRC_ALPHA},
     UI::WindowsAndMessaging::{
         EnumWindows, FindWindowExW, GetClassNameW, GetClientRect, GetParent,
         GetWindowLongW, GetWindowRect, HWND_TOP, IsWindow, IsWindowVisible,
-        SetParent, SetWindowPos, SetWindowLongW, UpdateLayeredWindow, ULW_ALPHA,
+        SetParent, SetWindowPos, SetWindowLongW, SystemParametersInfoW, UpdateLayeredWindow, ULW_ALPHA,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_CHILD, WS_EX_APPWINDOW,
         WS_EX_TOPMOST, WS_EX_LAYERED, WS_POPUP,
     },
@@ -31,8 +31,21 @@ fn hwnd(window: &Window) -> HWND {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DesktopHost { parent: HWND }
+
+pub(crate) fn primary_work_area() -> Option<(i32, i32, u32, u32)> {
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    let mut rect = RECT::default();
+    if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rect as *mut RECT).cast(), 0) } != 0 {
+        let w = (rect.right - rect.left).max(0) as u32;
+        let h = (rect.bottom - rect.top).max(0) as u32;
+        if w > 0 && h > 0 {
+            return Some((rect.left, rect.top, w, h));
+        }
+    }
+    None
+}
 
 impl DesktopHost {
     pub(crate) fn find() -> Option<Self> {
@@ -82,20 +95,24 @@ impl DesktopHost {
         unsafe { SetWindowPos(hwnd(window), HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
     }
 
-    pub(crate) fn refresh(&mut self, window: &Window) -> Result<(), String> {
-        let Some(current) = Self::find() else { return Ok(()); };
+    pub(crate) fn sync_with(&mut self, current: Self, window: &Window) -> Result<(), String> {
         let handle = hwnd(window);
         if unsafe { IsWindow(handle) } == 0 { return Ok(()); }
         if unsafe { GetParent(handle) } != current.parent {
             let mut rect = RECT::default();
+            let got_rect = unsafe { GetWindowRect(handle, &mut rect) } != 0;
             unsafe {
-                GetWindowRect(handle, &mut rect);
-                if SetParent(handle, current.parent).is_null() {
-                    return Err(format!("重新挂载桌面失败：{}", std::io::Error::last_os_error()));
+                SetLastError(0);
+                let previous = SetParent(handle, current.parent);
+                let error = GetLastError();
+                if previous.is_null() && error != 0 {
+                    return Err(format!("重新挂载桌面失败：{}", std::io::Error::from_raw_os_error(error as i32)));
                 }
             }
             *self = current;
-            self.set_position(window, PhysicalPosition::new(rect.left, rect.top));
+            if got_rect {
+                self.set_position(window, PhysicalPosition::new(rect.left, rect.top));
+            }
         }
         self.show_above_icons(window);
         Ok(())
@@ -151,15 +168,28 @@ impl LayeredBitmap {
     }
 
     pub(crate) fn present(&mut self, window: &Window, rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
+        self.present_pixels(window, rgba, width, height, false)
+    }
+
+    pub(crate) fn present_bgra(&mut self, window: &Window, bgra: &[u8], width: u32, height: u32) -> Result<(), String> {
+        self.present_pixels(window, bgra, width, height, true)
+    }
+
+    fn present_pixels(&mut self, window: &Window, pixels: &[u8], width: u32, height: u32, is_bgra: bool) -> Result<(), String> {
+        if width == 0 || height == 0 { return Ok(()); }
         if (self.width, self.height) != (width, height) { *self = Self::new(width, height)?; }
-        if rgba.len() != (width as usize * height as usize * 4) { return Err("桌面帧大小不匹配".into()); }
+        if pixels.len() != (width as usize * height as usize * 4) { return Err("桌面帧大小不匹配".into()); }
         let handle = hwnd(window);
         unsafe {
             let extended = GetWindowLongW(handle, -20) as u32;
             if extended & WS_EX_LAYERED == 0 { SetWindowLongW(handle, -20, (extended | WS_EX_LAYERED) as i32); }
-            let target = std::slice::from_raw_parts_mut(self.bits, rgba.len());
-            for (destination, source) in target.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
-                destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
+            let target = std::slice::from_raw_parts_mut(self.bits, pixels.len());
+            if is_bgra {
+                target.copy_from_slice(pixels);
+            } else {
+                for (destination, source) in target.chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
+                    destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
+                }
             }
             let size = SIZE { cx: width as i32, cy: height as i32 };
             let origin = POINT { x: 0, y: 0 };
@@ -226,9 +256,6 @@ pub(crate) fn saved_position() -> Option<PhysicalPosition<i32>> {
 
 pub(crate) fn save_position(position: PhysicalPosition<i32>) -> Result<(), String> {
     let path = position_path();
-    std::fs::create_dir_all(path.parent().expect("配置目录")).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(&Position { x: position.x, y: position.y }).map_err(|e| e.to_string())?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(temporary, path).map_err(|e| e.to_string())
+    crate::weather_data::atomic_write(&path, &bytes)
 }

@@ -2,7 +2,7 @@ use crate::qweather::{QWeatherConfig, WeatherProvider};
 use crate::weather_data::{Location, Settings};
 use egui::{Color32, RichText, Stroke};
 
-use crate::window_theme::{ACCENT as BLUE, ACCENT_INK, GROUP, INK, LINE, MUTED, NAV, SELECTED};
+use crate::window_theme::palette;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum SettingsPage {
@@ -14,7 +14,7 @@ pub(crate) enum SettingsPage {
 }
 
 impl SettingsPage {
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Weather => "天气服务",
             Self::Location => "位置管理",
@@ -56,6 +56,7 @@ pub(crate) enum Action {
     Locate,
     Save(Settings),
     TestNotification,
+    SaveNotifications(crate::notifications::NotificationConfig),
 }
 
 impl LocationDialog {
@@ -91,7 +92,38 @@ impl LocationDialog {
         let Some(saved) = &self.saved else {
             return true;
         };
+        if saved.location.is_none()
+            && self.latitude.trim().is_empty()
+            && self.longitude.trim().is_empty()
+            && self.place.trim().is_empty()
+        {
+            return self.provider != saved.provider
+                || self.network_location != saved.network_location
+                || self.interval.trim() != saved.refresh_minutes.to_string()
+                || self.qweather != saved.qweather
+                || self.notifications != saved.notifications;
+        }
         self.settings().map_or(true, |settings| settings != *saved)
+    }
+
+    pub(crate) fn has_notification_changes(&self) -> bool {
+        self.saved
+            .as_ref()
+            .is_none_or(|saved| saved.notifications != self.notifications)
+    }
+
+    pub(crate) fn sync_saved_notifications(
+        &mut self,
+        notifications: &crate::notifications::NotificationConfig,
+    ) {
+        self.notifications = notifications.clone();
+        if let Some(saved) = &mut self.saved {
+            saved.notifications = notifications.clone();
+        }
+    }
+
+    pub(crate) fn message_is_info(&self) -> bool {
+        self.message.starts_with("已") || self.message.starts_with("正在")
     }
 
     pub fn set_location(&mut self, location: Location) {
@@ -150,35 +182,29 @@ impl LocationDialog {
         crate::window_theme::background(root);
         egui::Panel::left("settings-navigation")
             .resizable(false)
-            .exact_size(164.0)
+            .exact_size(180.0)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(NAV).inner_margin(18.0))
+            .frame(egui::Frame::new().fill(palette().nav).inner_margin(14.0))
             .show(root, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-                    draw_sun(
-                        ui.painter(),
-                        rect.center(),
-                        8.0,
-                        Color32::from_rgb(117, 183, 255),
+                    crate::window_theme::brand_logo(ui, 30.0);
+                    ui.label(
+                        RichText::new("LiveCard")
+                            .size(18.0)
+                            .strong()
+                            .color(palette().ink),
                     );
-                    ui.label(RichText::new("天气卡片").size(17.0).color(INK));
                 });
                 ui.add_space(5.0);
                 ui.label(
-                    RichText::new("让天气，融入日常")
+                    RichText::new("天气与提醒")
                         .size(11.0)
-                        .color(Color32::from_rgb(144, 162, 187)),
+                        .color(palette().muted),
                 );
                 ui.add_space(24.0);
-                ui.label(
-                    RichText::new("偏好设置")
-                        .size(11.0)
-                        .color(Color32::from_rgb(120, 139, 166)),
-                );
+                ui.label(RichText::new("偏好设置").size(11.0).color(palette().muted));
                 ui.add_space(3.0);
                 for (index, page) in [
                     SettingsPage::Weather,
@@ -191,11 +217,11 @@ impl LocationDialog {
                 {
                     let active = self.page == page;
                     let fill = if active {
-                        SELECTED
+                        palette().selected
                     } else {
                         Color32::TRANSPARENT
                     };
-                    let color = if active { BLUE } else { MUTED };
+                    let color = palette().ink;
                     let (rect, response) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 40.0),
                         egui::Sense::click(),
@@ -210,30 +236,39 @@ impl LocationDialog {
                     });
                     ui.painter().rect_filled(
                         rect,
-                        7.0,
-                        if response.hovered() { SELECTED } else { fill },
+                        5.0,
+                        if active {
+                            fill
+                        } else if response.hovered() {
+                            palette().field
+                        } else {
+                            fill
+                        },
                     );
+                    if active {
+                        crate::window_theme::selection_indicator(ui.painter(), rect);
+                    }
                     crate::window_theme::nav_icon(
                         ui.painter(),
                         egui::Rect::from_center_size(
-                            rect.left_center() + egui::vec2(17.0, 0.0),
+                            rect.left_center() + egui::vec2(22.0, 0.0),
                             egui::vec2(18.0, 18.0),
                         ),
                         index,
                         color,
                     );
                     ui.painter().text(
-                        rect.left_center() + egui::vec2(34.0, 0.0),
+                        rect.left_center() + egui::vec2(42.0, 0.0),
                         egui::Align2::LEFT_CENTER,
                         page.title(),
-                        egui::FontId::proportional(13.0),
+                        egui::FontId::proportional(14.0),
                         color,
                     );
                     if response.has_focus() {
                         ui.painter().rect_stroke(
                             rect,
                             7.0,
-                            Stroke::new(1.0, BLUE),
+                            Stroke::new(1.0, palette().accent),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -246,12 +281,7 @@ impl LocationDialog {
                     ui.label(
                         RichText::new("你的桌面天气伴侣")
                             .size(11.0)
-                            .color(Color32::from_rgb(120, 139, 166)),
-                    );
-                    ui.label(
-                        RichText::new("DESKTOP WEATHER")
-                            .size(10.0)
-                            .color(Color32::from_rgb(92, 116, 148)),
+                            .color(palette().muted),
                     );
                 });
             });
@@ -261,8 +291,8 @@ impl LocationDialog {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(NAV)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .fill(palette().nav)
+                    .stroke(Stroke::new(1.0, palette().line))
                     .inner_margin(egui::Margin::symmetric(22, 13)),
             )
             .show(root, |ui| {
@@ -274,7 +304,11 @@ impl LocationDialog {
                             "设置已保存"
                         })
                         .size(12.0)
-                        .color(if has_changes { BLUE } else { MUTED }),
+                        .color(if has_changes {
+                            palette().accent
+                        } else {
+                            palette().muted
+                        }),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -284,11 +318,11 @@ impl LocationDialog {
                                     RichText::new("保存并更新")
                                         .size(14.0)
                                         .strong()
-                                        .color(ACCENT_INK),
+                                        .color(palette().accent_ink),
                                 )
-                                .fill(BLUE)
+                                .fill(palette().accent)
                                 .stroke(Stroke::NONE)
-                                .corner_radius(9)
+                                .corner_radius(4)
                                 .min_size(egui::vec2(132.0, 42.0)),
                             )
                             .clicked()
@@ -303,11 +337,13 @@ impl LocationDialog {
                         }
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("取消").size(14.0).color(MUTED))
-                                    .fill(GROUP)
-                                    .stroke(Stroke::new(1.0, LINE))
-                                    .corner_radius(9)
-                                    .min_size(egui::vec2(66.0, 42.0)),
+                                egui::Button::new(
+                                    RichText::new("取消").size(14.0).color(palette().muted),
+                                )
+                                .fill(palette().group)
+                                .stroke(Stroke::new(1.0, palette().line))
+                                .corner_radius(4)
+                                .min_size(egui::vec2(66.0, 42.0)),
                             )
                             .clicked()
                         {
@@ -324,8 +360,17 @@ impl LocationDialog {
             )
             .show(root, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
-                ui.label(RichText::new(self.page.title()).size(23.0).color(INK));
-                ui.label(RichText::new(self.page.subtitle()).size(13.0).color(MUTED));
+                ui.label(
+                    RichText::new(self.page.title())
+                        .size(26.0)
+                        .strong()
+                        .color(palette().ink),
+                );
+                ui.label(
+                    RichText::new(self.page.subtitle())
+                        .size(13.0)
+                        .color(palette().muted),
+                );
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt(match self.page {
@@ -337,16 +382,22 @@ impl LocationDialog {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if !self.message.is_empty() {
+                            let info = self.message_is_info();
+                            let color = if info {
+                                palette().accent
+                            } else {
+                                palette().error
+                            };
                             egui::Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(209, 142, 96, 18))
-                                .corner_radius(10)
+                                .fill(color.gamma_multiply(0.12))
+                                .corner_radius(8)
                                 .inner_margin(12.0)
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.label(
                                         RichText::new(&self.message)
                                             .size(13.0)
-                                            .color(crate::window_theme::ERROR),
+                                            .color(color),
                                     );
                                 });
                             ui.add_space(4.0);
@@ -362,7 +413,7 @@ impl LocationDialog {
         action
     }
 
-    fn weather_page(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn weather_page(&mut self, ui: &mut egui::Ui) {
         section_card(
             ui,
             "数据来源",
@@ -386,25 +437,38 @@ impl LocationDialog {
                         let active = self.provider == provider;
                         let response = ui.add_sized(
                             [width, 44.0],
-                            egui::Button::new(
-                                RichText::new(label).size(14.0).strong().color(if active {
-                                    BLUE
+                            egui::Button::new(RichText::new(label).size(14.0).strong().color(
+                                if active {
+                                    palette().accent
                                 } else {
-                                    MUTED
-                                }),
-                            )
-                            .fill(if active { SELECTED } else { GROUP })
+                                    palette().muted
+                                },
+                            ))
+                            .fill(if active {
+                                palette().selected
+                            } else {
+                                palette().group
+                            })
                             .stroke(Stroke::new(
                                 if active { 1.5 } else { 1.0 },
-                                if active { BLUE } else { LINE },
+                                if active {
+                                    palette().accent
+                                } else {
+                                    palette().line
+                                },
                             ))
                             .corner_radius(9),
                         );
                         if response.clicked() {
                             self.provider = provider;
                             if provider == WeatherProvider::QWeather {
-                                self.interval =
-                                    self.interval.parse::<u64>().unwrap_or(5).max(5).to_string();
+                                self.interval = self
+                                    .interval
+                                    .trim()
+                                    .parse::<u64>()
+                                    .unwrap_or(5)
+                                    .max(5)
+                                    .to_string();
                             }
                             self.message.clear();
                         }
@@ -427,7 +491,12 @@ impl LocationDialog {
                         false,
                     );
                     ui.add_space(2.0);
-                    ui.label(RichText::new("API Key").size(12.0).strong().color(INK));
+                    ui.label(
+                        RichText::new("API Key")
+                            .size(12.0)
+                            .strong()
+                            .color(palette().ink),
+                    );
                     ui.horizontal(|ui| {
                         let width = (ui.available_width() - 74.0).max(100.0);
                         ui.add_sized(
@@ -451,7 +520,7 @@ impl LocationDialog {
                     ui.label(
                         RichText::new("凭据保存在本机，默认隐藏显示。")
                             .size(11.0)
-                            .color(MUTED),
+                            .color(palette().muted),
                     );
                 },
             );
@@ -464,14 +533,14 @@ impl LocationDialog {
                     ui.label(
                         RichText::new("使用已有的彩云天气数据服务。你的位置与更新偏好会继续保留。")
                             .size(13.0)
-                            .color(MUTED),
+                            .color(palette().muted),
                     );
                 },
             );
         }
     }
 
-    fn location_page(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+    pub(crate) fn location_page(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
         section(
             ui,
             "我的位置",
@@ -520,7 +589,7 @@ impl LocationDialog {
                     let width = (ui.available_width() - 98.0).max(100.0);
                     ui.add_sized(
                         [width, 40.0],
-                        text_edit(&mut self.map_link, "粘贴彩云天气地图链接", false),
+                        text_edit(&mut self.map_link, "粘贴彩云地图链接或「经度,纬度」坐标", false),
                     );
                     if ui
                         .add_enabled(
@@ -528,10 +597,9 @@ impl LocationDialog {
                             secondary_button("导入坐标").min_size(egui::vec2(88.0, 40.0)),
                         )
                         .clicked()
+                        && let Err(message) = self.import_map_link()
                     {
-                        if let Err(message) = self.import_map_link() {
-                            self.message = message;
-                        }
+                        self.message = message;
                     }
                 });
                 ui.horizontal(|ui| {
@@ -551,25 +619,28 @@ impl LocationDialog {
                         self.message = "正在获取公网 IP 对应的位置…".into();
                         *action = Some(Action::Locate);
                     }
-                    ui.checkbox(
-                        &mut self.network_location,
-                        RichText::new("启动时自动重新定位").size(12.0),
-                    )
-                    .on_hover_text("按公网 IP 重新定位。手动调整坐标后会自动关闭此选项。");
+                    ui.add_space(8.0);
+                    crate::window_theme::switch_control(ui, &mut self.network_location, true)
+                        .on_hover_text("按公网 IP 重新定位。手动调整坐标后会自动关闭此选项。");
+                    ui.label(RichText::new("启动时自动重新定位").size(12.0));
                 });
                 ui.label(
                     RichText::new("IP 定位为大致位置，代理可能影响结果；保存前请核对。")
                         .size(11.0)
-                        .color(MUTED),
+                        .color(palette().muted),
                 );
             },
         );
     }
 
-    fn notifications_page(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+    pub(crate) fn notifications_page(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
         grouped_section(ui, "天气提醒", |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("允许天气通知").size(13.0).color(INK));
+                ui.label(
+                    RichText::new("允许天气通知")
+                        .size(13.0)
+                        .color(palette().ink),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     toggle(ui, &mut self.notifications.enabled, "天气通知");
                     if ui
@@ -584,8 +655,8 @@ impl LocationDialog {
             });
             if let Some(result) = &self.notification_feedback {
                 let (message, color) = match result {
-                    Ok(message) => (message, crate::window_theme::SUCCESS),
-                    Err(message) => (message, crate::window_theme::ERROR),
+                    Ok(message) => (message, palette().success),
+                    Err(message) => (message, palette().error),
                 };
                 ui.label(RichText::new(message).size(11.0).color(color));
             }
@@ -603,7 +674,7 @@ impl LocationDialog {
                 );
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("提前时间").size(12.0).color(INK));
+                    ui.label(RichText::new("提前时间").size(12.0).color(palette().ink));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         for minutes in [120, 60, 30, 20, 10] {
                             let active = self.notifications.lead_minutes == minutes;
@@ -614,10 +685,16 @@ impl LocationDialog {
                                             minutes as i64,
                                         ))
                                         .size(11.0)
-                                        .color(if active { BLUE } else { MUTED }),
+                                        .color(
+                                            if active {
+                                                palette().accent
+                                            } else {
+                                                palette().muted
+                                            },
+                                        ),
                                     )
                                     .fill(if active {
-                                        SELECTED
+                                        palette().selected
                                     } else {
                                         Color32::TRANSPARENT
                                     })
@@ -637,30 +714,27 @@ impl LocationDialog {
         ui.label(
             RichText::new("雨雪提醒需要有效分钟预报；隐藏时也可提醒，模拟与缓存不发送。")
                 .size(11.0)
-                .color(MUTED),
+                .color(palette().muted),
         );
         ui.add_space(5.0);
         grouped_section(ui, "安静时段", |ui| {
             toggle_row(
                 ui,
                 "免打扰",
-                "所有自动通知遵守此时段",
+                "天气与待办自动通知均遵守此时段",
                 &mut self.notifications.quiet,
             );
             ui.separator();
-            ui.add_enabled_ui(
-                self.notifications.enabled && self.notifications.quiet,
-                |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("静默时间").size(12.0).color(INK));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            hour_select(ui, "quiet-end", &mut self.notifications.quiet_end);
-                            ui.label(RichText::new("—").color(MUTED));
-                            hour_select(ui, "quiet-start", &mut self.notifications.quiet_start);
-                        });
+            ui.add_enabled_ui(self.notifications.quiet, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("静默时间").size(12.0).color(palette().ink));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        hour_select(ui, "quiet-end", &mut self.notifications.quiet_end);
+                        ui.label(RichText::new("—").color(palette().muted));
+                        hour_select(ui, "quiet-start", &mut self.notifications.quiet_start);
                     });
-                },
-            );
+                });
+            });
         });
         ui.add_space(5.0);
         grouped_section(ui, "每日简报", |ui| {
@@ -669,7 +743,7 @@ impl LocationDialog {
                 if self.notifications.daily {
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("发送时间").size(12.0).color(INK));
+                        ui.label(RichText::new("发送时间").size(12.0).color(palette().ink));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             egui::ComboBox::from_id_salt("daily-minute")
                                 .selected_text(format!("{:02}", self.notifications.daily_minute))
@@ -705,7 +779,7 @@ impl LocationDialog {
         });
     }
 
-    fn updates_page(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn updates_page(&mut self, ui: &mut egui::Ui) {
         let interval = self.interval.trim().parse::<u64>().unwrap_or(5).clamp(
             if self.provider == WeatherProvider::QWeather {
                 5
@@ -720,21 +794,41 @@ impl LocationDialog {
             "更新频率",
             "后台定时获取天气，窗口隐藏时也会更新",
             |ui| {
-                ui.label(RichText::new("刷新间隔").size(12.0).strong().color(INK));
+                ui.label(
+                    RichText::new("刷新间隔")
+                        .size(12.0)
+                        .strong()
+                        .color(palette().ink),
+                );
                 ui.horizontal(|ui| {
                     ui.add_sized([84.0, 40.0], text_edit(&mut self.interval, "5", false));
-                    ui.label(RichText::new("分钟").size(13.0).color(MUTED));
+                    ui.label(RichText::new("分钟").size(13.0).color(palette().muted));
                     for minutes in [5, 15, 30, 60] {
                         let active = self.interval.trim() == minutes.to_string();
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(minutes.to_string())
-                                        .size(12.0)
-                                        .color(if active { BLUE } else { MUTED }),
+                                    RichText::new(minutes.to_string()).size(12.0).color(
+                                        if active {
+                                            palette().accent
+                                        } else {
+                                            palette().muted
+                                        },
+                                    ),
                                 )
-                                .fill(if active { SELECTED } else { GROUP })
-                                .stroke(Stroke::new(1.0, if active { BLUE } else { LINE }))
+                                .fill(if active {
+                                    palette().selected
+                                } else {
+                                    palette().group
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if active {
+                                        palette().accent
+                                    } else {
+                                        palette().line
+                                    },
+                                ))
                                 .corner_radius(8)
                                 .min_size(egui::vec2(44.0, 36.0)),
                             )
@@ -751,7 +845,7 @@ impl LocationDialog {
                         "支持 1～60 分钟，推荐 5 分钟。"
                     })
                     .size(11.0)
-                    .color(MUTED),
+                    .color(palette().muted),
                 );
                 if self.provider == WeatherProvider::QWeather {
                     ui.add_space(2.0);
@@ -759,12 +853,12 @@ impl LocationDialog {
                         RichText::new(format!("本设置预计约 {count} 次 / 月"))
                             .size(16.0)
                             .strong()
-                            .color(BLUE),
+                            .color(palette().accent),
                     );
                     ui.label(
                         RichText::new("按连续运行 31 天估算，以控制台剩余额度为准。")
                             .size(11.0)
-                            .color(MUTED),
+                            .color(palette().muted),
                     );
                 }
             },
@@ -776,25 +870,26 @@ impl LocationDialog {
             "提前了解附近的雨雪变化",
             |ui| {
                 if self.provider == WeatherProvider::QWeather {
-                    ui.checkbox(
+                    crate::window_theme::toggle_line(
+                        ui,
+                        "获取分钟级降水预报",
                         &mut self.qweather.minutely,
-                        RichText::new("获取分钟级降水预报").size(13.0),
                     );
                     ui.label(
                         RichText::new("开启后，天气卡片会显示预计降水时间或停止时间。")
                             .size(12.0)
-                            .color(MUTED),
+                            .color(palette().muted),
                     );
                     ui.label(
                         RichText::new("该接口不可用时，其他天气数据仍会正常显示。")
                             .size(11.0)
-                            .color(MUTED),
+                            .color(palette().muted),
                     );
                 } else {
                     ui.label(
                         RichText::new("彩云天气会随天气更新获取分钟级降水预报。")
                             .size(13.0)
-                            .color(INK),
+                            .color(palette().ink),
                     );
                 }
             },
@@ -811,34 +906,12 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, label)
     });
-    let fill = if *value {
-        BLUE
-    } else {
-        Color32::from_rgb(87, 112, 129)
-    };
-    let fill = if ui.is_enabled() {
-        fill
-    } else {
-        fill.gamma_multiply(0.45)
-    };
-    ui.painter().rect_filled(rect, 12.0, fill);
-    ui.painter().circle_filled(
-        egui::pos2(
-            if *value {
-                rect.right() - 11.5
-            } else {
-                rect.left() + 11.5
-            },
-            rect.center().y,
-        ),
-        8.5,
-        Color32::WHITE,
-    );
+    crate::window_theme::switch(ui.painter(), rect, *value, ui.is_enabled());
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(2.0),
             13.0,
-            Stroke::new(1.0, BLUE),
+            Stroke::new(1.0, palette().accent),
             egui::StrokeKind::Outside,
         );
     }
@@ -865,7 +938,10 @@ fn toggle_row(ui: &mut egui::Ui, title: &str, description: &str, value: &mut boo
         egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, title)
     });
     let painter = ui.painter();
-    for (text, size, color, offset) in [(title, 13.0, INK, 0.0), (description, 11.0, MUTED, 19.0)] {
+    for (text, size, color, offset) in [
+        (title, 13.0, palette().ink, 0.0),
+        (description, 11.0, palette().muted, 19.0),
+    ] {
         if text.is_empty() {
             continue;
         }
@@ -892,36 +968,18 @@ fn toggle_row(ui: &mut egui::Ui, title: &str, description: &str, value: &mut boo
         egui::pos2(rect.right() - 20.0, rect.center().y),
         egui::vec2(40.0, 23.0),
     );
-    let fill = if *value {
-        BLUE
-    } else {
-        Color32::from_rgb(87, 112, 129)
-    };
-    painter.rect_filled(
-        switch,
-        12.0,
-        if ui.is_enabled() {
-            fill
-        } else {
-            fill.gamma_multiply(0.45)
-        },
-    );
-    painter.circle_filled(
-        egui::pos2(
-            if *value {
-                switch.right() - 11.5
-            } else {
-                switch.left() + 11.5
-            },
-            switch.center().y,
-        ),
-        8.5,
-        Color32::WHITE,
-    );
+    crate::window_theme::switch(painter, switch, *value, ui.is_enabled());
     if response.has_focus() {
-        painter.rect_stroke(rect, 5.0, Stroke::new(1.0, BLUE), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            rect,
+            5.0,
+            Stroke::new(1.0, palette().accent),
+            egui::StrokeKind::Inside,
+        );
     }
-    response.on_hover_text(description);
+    if !description.is_empty() {
+        response.on_hover_text(description);
+    }
 }
 
 fn hour_select(ui: &mut egui::Ui, id: &str, hour: &mut u8) {
@@ -936,30 +994,16 @@ fn hour_select(ui: &mut egui::Ui, id: &str, hour: &mut u8) {
         });
 }
 
-fn draw_sun(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32) {
-    painter.circle_stroke(center, radius * 0.65, Stroke::new(2.0, color));
-    for i in 0..8 {
-        let angle = i as f32 * std::f32::consts::TAU / 8.0;
-        let direction = egui::vec2(angle.cos(), angle.sin());
-        painter.line_segment(
-            [
-                center + direction * radius,
-                center + direction * (radius + 4.0),
-            ],
-            Stroke::new(1.6, color),
-        );
-    }
-}
-
 fn section(ui: &mut egui::Ui, title: &str, subtitle: &str, contents: impl FnOnce(&mut egui::Ui)) {
     section_card(ui, title, subtitle, None, contents);
 }
 
 fn grouped_section(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui)) {
-    ui.label(RichText::new(title).size(11.0).color(MUTED));
+    ui.label(RichText::new(title).size(11.0).color(palette().muted));
     egui::Frame::new()
-        .fill(GROUP)
-        .corner_radius(10)
+        .fill(palette().group)
+        .stroke(Stroke::new(1.0, palette().line))
+        .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(14, 9))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -975,40 +1019,41 @@ fn section_card(
     badge: Option<&str>,
     contents: impl FnOnce(&mut egui::Ui),
 ) {
-    egui::Frame::new()
-        .fill(GROUP)
-        .stroke(Stroke::NONE)
-        .corner_radius(10)
-        .inner_margin(14.0)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing = egui::vec2(10.0, 5.0);
-            if let Some(badge) = badge {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).size(15.0).strong().color(INK));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::Frame::new()
-                            .fill(SELECTED)
-                            .corner_radius(6)
-                            .inner_margin(egui::Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(badge)
-                                        .size(11.0)
-                                        .color(crate::window_theme::SUCCESS),
-                                );
-                            });
-                    });
+    crate::window_theme::surface_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.spacing_mut().item_spacing = egui::vec2(10.0, 5.0);
+        if let Some(badge) = badge {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(title)
+                        .size(15.0)
+                        .strong()
+                        .color(palette().ink),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::Frame::new()
+                        .fill(palette().selected)
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(badge).size(11.0).color(palette().success));
+                        });
                 });
-            } else {
-                ui.label(RichText::new(title).size(15.0).strong().color(INK));
-            }
-            if !subtitle.is_empty() {
-                ui.label(RichText::new(subtitle).size(11.0).color(MUTED));
-            }
-            ui.add_space(2.0);
-            contents(ui);
-        });
+            });
+        } else {
+            ui.label(
+                RichText::new(title)
+                    .size(15.0)
+                    .strong()
+                    .color(palette().ink),
+            );
+        }
+        if !subtitle.is_empty() {
+            ui.label(RichText::new(subtitle).size(11.0).color(palette().muted));
+        }
+        ui.add_space(2.0);
+        contents(ui);
+    });
 }
 
 fn text_edit<'a>(
@@ -1020,7 +1065,7 @@ fn text_edit<'a>(
         .hint_text(placeholder)
         .password(password)
         .font(egui::FontId::proportional(13.0))
-        .text_color(INK)
+        .text_color(palette().ink)
         .margin(egui::Margin::symmetric(12, 10))
         .desired_width(f32::INFINITY)
 }
@@ -1033,7 +1078,12 @@ fn input(
     password: bool,
 ) -> egui::Response {
     ui.vertical(|ui| {
-        ui.label(RichText::new(label).size(12.0).strong().color(INK));
+        ui.label(
+            RichText::new(label)
+                .size(12.0)
+                .strong()
+                .color(palette().ink),
+        );
         ui.add_sized(
             [ui.available_width(), 40.0],
             text_edit(value, placeholder, password),
@@ -1043,10 +1093,10 @@ fn input(
 }
 
 fn secondary_button(label: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).size(12.0).color(INK))
-        .fill(GROUP)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(8)
+    egui::Button::new(RichText::new(label).size(12.0).color(palette().ink))
+        .fill(palette().group)
+        .stroke(Stroke::new(1.0, palette().line))
+        .corner_radius(4)
 }
 
 pub(crate) fn configure_style(ctx: &egui::Context) {
@@ -1054,14 +1104,21 @@ pub(crate) fn configure_style(ctx: &egui::Context) {
 }
 
 fn parse_map_link(text: &str) -> Result<(f64, f64), String> {
-    let coordinates = text
-        .trim()
-        .split_once("caiyunapp.com/map/")
-        .and_then(|(_, suffix)| suffix.split_once('#').map(|(_, hash)| hash))
-        .ok_or("请粘贴带经纬度的彩云地图链接")?;
-    let mut parts = coordinates
-        .trim_end_matches(|c| c == ')' || c == ']')
-        .split(',');
+    let trimmed = text.trim();
+    let coordinates = if let Some((_, suffix)) = trimmed.split_once("caiyunapp.com/map/") {
+        suffix
+            .split_once('#')
+            .map(|(_, hash)| hash)
+            .ok_or("请粘贴带经纬度的彩云地图链接")?
+            .split(['?', '/'])
+            .next()
+            .unwrap_or("")
+    } else if !trimmed.contains("://") && trimmed.contains(',') {
+        trimmed
+    } else {
+        return Err("请粘贴带经纬度的彩云地图链接或「经度,纬度」坐标".into());
+    };
+    let mut parts = coordinates.trim_end_matches([')', ']']).split(',');
     let longitude: f64 = parts
         .next()
         .and_then(|s| s.trim().parse().ok())

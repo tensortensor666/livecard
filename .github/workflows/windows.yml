@@ -21,11 +21,16 @@ jobs:
         run: cargo test --release --locked
       - name: Build desktop app
         run: cargo build --release --locked
+      - name: Verify installation and update
+        shell: pwsh
+        run: .\scripts\verify-install.ps1
       - name: Package portable app
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path package
+          New-Item -ItemType Directory -Path package/scripts
           Copy-Item target/release/livecard.exe, README.md -Destination package
+          Copy-Item scripts/install.ps1, scripts/install-common.ps1 -Destination package/scripts
           Compress-Archive -Path package/* -DestinationPath LiveCard-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:

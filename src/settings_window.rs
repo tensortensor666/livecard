@@ -17,21 +17,39 @@ pub(crate) struct SettingsWindow {
     renderer: Renderer,
     pub frames: u64,
     pub last_frame: std::time::Instant,
+    pub repaint_after: std::time::Duration,
     verify: bool,
     verification_page: usize,
     pub verified: bool,
     detail: bool,
     pub close_requested: bool,
+    manager: bool,
+    applied_theme: Option<crate::theme_palette::Theme>,
+}
+
+#[derive(Clone, Copy)]
+enum WindowRole {
+    Settings,
+    Detail,
+    Manager,
 }
 
 impl SettingsWindow {
+    pub(crate) fn new_manager(
+        el: &ActiveEventLoop,
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+    ) -> Result<Self, String> {
+        Self::new_role(el, instance, adapter, device, WindowRole::Manager)
+    }
     pub fn new(
         el: &ActiveEventLoop,
         instance: &wgpu::Instance,
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
     ) -> Result<Self, String> {
-        Self::new_kind(el, instance, adapter, device, false)
+        Self::new_role(el, instance, adapter, device, WindowRole::Settings)
     }
 
     pub(crate) fn new_detail(
@@ -40,67 +58,69 @@ impl SettingsWindow {
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
     ) -> Result<Self, String> {
-        Self::new_kind(el, instance, adapter, device, true)
+        Self::new_role(el, instance, adapter, device, WindowRole::Detail)
     }
 
-    fn new_kind(
+    fn new_role(
         el: &ActiveEventLoop,
         instance: &wgpu::Instance,
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
-        detail: bool,
+        role: WindowRole,
     ) -> Result<Self, String> {
-        let attrs = Window::default_attributes()
-            .with_title(if detail {
-                "天气卡片 · 降水预报"
-            } else {
-                "天气卡片 · 设置"
-            })
-            .with_inner_size(if detail {
+        let detail = matches!(role, WindowRole::Detail);
+        let manager = matches!(role, WindowRole::Manager);
+        let palette = crate::window_theme::palette();
+        let initial_theme = if palette.dark {
+            winit::window::Theme::Dark
+        } else {
+            winit::window::Theme::Light
+        };
+        let (title, inner_size, min_size) = match role {
+            WindowRole::Manager => (
+                "LiveCard · 管理中心",
+                LogicalSize::new(980.0, 760.0),
+                LogicalSize::new(760.0, 580.0),
+            ),
+            WindowRole::Detail => (
+                "LiveCard · 降水预报",
                 if std::env::args().any(|arg| arg == "--verify-precipitation-compact") {
                     LogicalSize::new(480.0, 460.0)
                 } else {
                     LogicalSize::new(620.0, 600.0)
-                }
-            } else if std::env::args().any(|arg| arg == "--verify-settings-compact") {
-                LogicalSize::new(680.0, 540.0)
-            } else {
-                LogicalSize::new(760.0, 680.0)
-            })
-            .with_min_inner_size(if detail {
-                LogicalSize::new(480.0, 460.0)
-            } else {
-                LogicalSize::new(680.0, 540.0)
-            })
-            .with_theme(Some(winit::window::Theme::Dark))
+                },
+                LogicalSize::new(480.0, 460.0),
+            ),
+            WindowRole::Settings => (
+                "LiveCard · 设置",
+                if std::env::args().any(|arg| arg == "--verify-settings-compact") {
+                    LogicalSize::new(680.0, 540.0)
+                } else {
+                    LogicalSize::new(760.0, 680.0)
+                },
+                LogicalSize::new(680.0, 540.0),
+            ),
+        };
+        let attrs = Window::default_attributes()
+            .with_title(title)
+            .with_inner_size(inner_size)
+            .with_min_inner_size(min_size)
+            .with_theme(Some(initial_theme))
+            .with_window_icon(crate::window_brand::icon())
             .with_decorations(true)
             .with_transparent(false)
             .with_resizable(true);
         #[cfg(windows)]
-        let attrs = attrs.with_skip_taskbar(false);
+        let attrs = attrs
+            .with_skip_taskbar(false)
+            .with_taskbar_icon(crate::window_brand::icon());
         let window = Arc::new(
             el.create_window(attrs)
-                .map_err(|e| format!("打开设置窗口失败：{e}"))?,
+                .map_err(|e| format!("打开窗口失败：{e}"))?,
         );
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, WS_CAPTION, WS_EX_APPWINDOW,
-                WS_EX_TOOLWINDOW,
-            };
-            use winit::raw_window_handle::HasWindowHandle;
-            if let winit::raw_window_handle::RawWindowHandle::Win32(handle) =
-                window.window_handle().map_err(|e| e.to_string())?.as_raw()
-            {
-                let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-                let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-                let extended = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-                let caption = style & WS_CAPTION == WS_CAPTION;
-                let taskbar = extended & WS_EX_APPWINDOW != 0 && extended & WS_EX_TOOLWINDOW == 0;
-                eprintln!(
-                    "[settings] native_titlebar={caption}, taskbar={taskbar}, independent_window=true"
-                );
-            }
+        crate::window_brand::apply(&window);
+        if crate::ui_feedback::is_verify_mode() {
+            crate::window_brand::verify(&window);
         }
         if let Some(monitor) = window.current_monitor() {
             let origin = monitor.position();
@@ -116,23 +136,22 @@ impl SettingsWindow {
             .map_err(|e| e.to_string())?;
         let size = window.inner_size();
         let mut config = surface
-            .get_default_config(adapter, size.width, size.height)
+            .get_default_config(adapter, size.width.max(1), size.height.max(1))
             .ok_or("设置窗口图形初始化失败")?;
         config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
-        let verify = std::env::args().any(|arg| {
-            arg == if detail {
-                "--verify-precipitation"
-            } else {
-                "--verify-settings"
-            }
-        });
+        let verify = match role {
+            WindowRole::Manager => std::env::args()
+                .any(|arg| arg == "--verify-manager" || arg == "--verify-countdowns"),
+            WindowRole::Detail => std::env::args().any(|arg| arg == "--verify-precipitation"),
+            WindowRole::Settings => std::env::args().any(|arg| arg == "--verify-settings"),
+        };
         if verify {
             if !surface
                 .get_capabilities(adapter)
                 .usages
                 .contains(wgpu::TextureUsages::COPY_SRC)
             {
-                return Err("设置窗口不支持 GPU 截图验证".into());
+                return Err("窗口不支持 GPU 截图验证".into());
             }
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
@@ -159,12 +178,39 @@ impl SettingsWindow {
             renderer,
             frames: 0,
             last_frame: std::time::Instant::now(),
+            repaint_after: std::time::Duration::MAX,
             verify,
             verification_page: 0,
             verified: false,
             detail,
             close_requested: false,
+            manager,
+            applied_theme: Some(crate::theme_palette::resolved()),
         })
+    }
+
+    pub(crate) fn needs_repaint(&self) -> bool {
+        if self.verify && !self.verified {
+            return true;
+        }
+        if crate::window_theme::transition_active(&self.ctx) {
+            return true;
+        }
+        self.repaint_after < std::time::Duration::from_secs(3600)
+            && self.last_frame.elapsed() >= self.repaint_after
+    }
+
+    pub(crate) fn next_wakeup(&self) -> Option<std::time::Instant> {
+        if self.verify && !self.verified {
+            return Some(self.last_frame + std::time::Duration::from_millis(33));
+        }
+        if crate::window_theme::transition_active(&self.ctx) {
+            return Some(self.last_frame + std::time::Duration::from_millis(16));
+        }
+        if self.repaint_after < std::time::Duration::from_secs(3600) {
+            return Some(self.last_frame + self.repaint_after);
+        }
+        None
     }
 
     pub fn on_event(&mut self, event: &WindowEvent, device: &wgpu::Device) {
@@ -173,13 +219,14 @@ impl SettingsWindow {
         if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
             self.window.request_redraw();
         }
-        if let WindowEvent::Resized(size) = event {
-            if size.width > 0 && size.height > 0 {
-                self.config.width = size.width;
-                self.config.height = size.height;
-                self.surface.configure(device, &self.config);
-                self.window.request_redraw();
-            }
+        if let WindowEvent::Resized(size) = event
+            && size.width > 0
+            && size.height > 0
+        {
+            self.config.width = size.width;
+            self.config.height = size.height;
+            self.surface.configure(device, &self.config);
+            self.window.request_redraw();
         }
     }
 
@@ -189,7 +236,7 @@ impl SettingsWindow {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<Action> {
-        self.draw_frame(form, None, device, queue)
+        self.draw_frame(form, None, None, device, queue)
     }
 
     pub(crate) fn draw_detail(
@@ -198,17 +245,42 @@ impl SettingsWindow {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) {
-        self.draw_frame(&mut LocationDialog::default(), Some(details), device, queue);
+        self.draw_frame(
+            &mut LocationDialog::default(),
+            Some(details),
+            None,
+            device,
+            queue,
+        );
+    }
+
+    pub(crate) fn draw_manager(
+        &mut self,
+        manager: &mut crate::business_ui::Manager,
+        store: &mut crate::business::Store,
+        form: &mut LocationDialog,
+        autostart: bool,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<Action> {
+        self.draw_frame(form, None, Some((manager, store, autostart)), device, queue)
     }
 
     fn draw_frame(
         &mut self,
         form: &mut LocationDialog,
         details: Option<&crate::precipitation_ui::Details>,
+        manager: Option<(
+            &mut crate::business_ui::Manager,
+            &mut crate::business::Store,
+            bool,
+        )>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<Action> {
         self.last_frame = std::time::Instant::now();
+        crate::window_theme::configure(&self.ctx);
+        crate::window_brand::sync(&self.window, &mut self.applied_theme);
         if self.verify
             && !self.detail
             && self.frames == 0
@@ -235,27 +307,57 @@ impl SettingsWindow {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             _ => {
+                self.config.width = size.width;
+                self.config.height = size.height;
                 self.surface.configure(device, &self.config);
                 self.window.request_redraw();
                 return None;
             }
         };
         let mut action = None;
+        let mut manager = manager;
+        static FLAGS: std::sync::OnceLock<(bool, bool, bool)> = std::sync::OnceLock::new();
+        let (themes, interactions_flag, countdowns_flag) = *FLAGS.get_or_init(|| {
+            let args: Vec<String> = std::env::args().collect();
+            (
+                args.iter().any(|a| a == "--verify-manager-themes"),
+                args.iter().any(|a| a == "--verify-interactions"),
+                args.iter().any(|a| a == "--verify-countdowns"),
+            )
+        });
+        let interactions = self.verify && self.manager && interactions_flag;
+        let countdowns = self.verify && self.manager && countdowns_flag;
+        if themes && self.manager && self.frames == 0 {
+            let (manager, store, _) = manager.as_mut().expect("主题验证的管理中心");
+            manager.go(crate::business_ui::Page::General);
+            assert!(manager.choose_theme(store, crate::theme_palette::Theme::Sky));
+        }
         let output = self
             .ctx
             .run_ui(self.state.take_egui_input(&self.window), |ctx| {
-                if let Some(details) = details {
+                if let Some((manager, store, autostart)) = manager.as_mut() {
+                    if interactions {
+                        manager.verify_interactions(ctx, store, self.frames);
+                    }
+                    action = manager.draw(ctx, store, form, *autostart);
+                } else if let Some(details) = details {
                     self.close_requested =
                         crate::precipitation_ui::draw(ctx, details, chrono::Utc::now().timestamp());
                 } else {
                     action = form.draw(ctx);
                 }
             });
+        self.repaint_after = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
         self.state
             .handle_platform_output(&self.window, output.platform_output);
         let jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        let tex_size = frame.texture.size();
         let screen = ScreenDescriptor {
-            size_in_pixels: [size.width, size.height],
+            size_in_pixels: [tex_size.width, tex_size.height],
             pixels_per_point: output.pixels_per_point,
         };
         for (id, deltas) in &output.textures_delta.set {
@@ -270,6 +372,13 @@ impl SettingsWindow {
             .renderer
             .update_buffers(device, queue, &mut encoder, &jobs, &screen);
         let view = frame.texture.create_view(&Default::default());
+        let bg = crate::window_theme::palette().base;
+        let clear = wgpu::Color {
+            r: (bg.r() as f64 / 255.0).powf(2.2),
+            g: (bg.g() as f64 / 255.0).powf(2.2),
+            b: (bg.b() as f64 / 255.0).powf(2.2),
+            a: 1.0,
+        };
         {
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("settings"),
@@ -278,12 +387,7 @@ impl SettingsWindow {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.08,
-                            g: 0.08,
-                            b: 0.08,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -300,7 +404,124 @@ impl SettingsWindow {
                 .into_iter()
                 .chain(std::iter::once(encoder.finish())),
         );
-        if self.verify && self.detail && !self.verified && self.frames >= 6 {
+        if self.verify
+            && self.manager
+            && themes
+            && !self.verified
+            && self.frames >= 6
+            && self.frames.is_multiple_of(6)
+        {
+            let theme = crate::theme_palette::selected();
+            capture(
+                &frame.texture,
+                device,
+                queue,
+                &format!("verified-theme-{}-manager.png", theme.name()),
+            );
+            crate::window_brand::verify(&self.window);
+            crate::window_brand::capture_frame(
+                &self.window,
+                &format!("verified-theme-{}-manager-frame.png", theme.name()),
+            )
+            .expect("多主题原生窗口截图");
+            self.verification_page += 1;
+            if self.verification_page == crate::theme_palette::Theme::ALL.len() {
+                self.verified = true;
+                println!(
+                    "多主题切换验证通过：同一窗口依次切换五种主题，主题保存、控件、标题栏与图标已验证"
+                );
+            } else {
+                let (manager, store, _) = manager.as_mut().unwrap();
+                assert!(manager.choose_theme(
+                    store,
+                    crate::theme_palette::Theme::ALL[self.verification_page]
+                ));
+            }
+        }
+        if self.verify
+            && self.manager
+            && !themes
+            && !interactions
+            && !countdowns
+            && !self.verified
+            && self.frames >= 6
+            && self.frames % 4 == 2
+        {
+            let (manager, _, _) = manager.as_mut().unwrap();
+            capture(
+                &frame.texture,
+                device,
+                queue,
+                &format!("verified-manager-{}.png", self.verification_page),
+            );
+            crate::window_brand::capture_frame(
+                &self.window,
+                &format!("verified-manager-frame-{}.png", self.verification_page),
+            )
+            .expect("捕获管理中心标题栏");
+            self.verification_page += 1;
+            if self.verification_page >= crate::business_ui::Page::ALL.len() {
+                self.verified = true;
+                println!(
+                    "管理中心 GPU 验证通过：{} 个页面已保存截图",
+                    crate::business_ui::Page::ALL.len()
+                );
+            } else {
+                manager.page = crate::business_ui::Page::ALL[self.verification_page];
+            }
+        }
+        if countdowns && !self.verified {
+            if self.frames == 6 {
+                capture(
+                    &frame.texture,
+                    device,
+                    queue,
+                    "verified-countdowns-manager.png",
+                );
+                let (manager, _, _) = manager.as_mut().unwrap();
+                manager.verify_countdown_editor();
+            }
+            if self.frames >= 14 {
+                capture(
+                    &frame.texture,
+                    device,
+                    queue,
+                    "verified-countdowns-editor.png",
+                );
+                self.verified = true;
+                crate::window_brand::verify(&self.window);
+                println!(
+                    "倒数日管理验证通过：公历、农历、分类、置顶、重复与进阶设置，列表和添加表单已截图"
+                );
+            }
+        }
+        if interactions && !self.verified {
+            let name = match self.frames {
+                16 => Some("completion"),
+                40 => Some("progress"),
+                68 => Some("progress-finished"),
+                78 => Some("goal-completed"),
+                110 => Some("settings"),
+                130 => Some("density"),
+                _ => None,
+            };
+            if let Some(name) = name {
+                capture(
+                    &frame.texture,
+                    device,
+                    queue,
+                    &format!("verified-feedback-{name}.png"),
+                );
+            }
+            if self.frames >= 138 {
+                self.verified = true;
+                crate::window_brand::verify(&self.window);
+                println!(
+                    "动效与操作反馈验证通过：完成淡出、精确金额终值、进度、计划完成、提示、密度与静音默认值；六个阶段已截图"
+                );
+            }
+        }
+        if self.verify && !self.manager && self.detail && !self.verified && self.frames >= 6 {
             let details = details.expect("降水验证数据");
             let case = std::env::args()
                 .find_map(|arg| arg.strip_prefix("--detail-case=").map(str::to_owned))
@@ -324,12 +545,19 @@ impl SettingsWindow {
                 ),
             );
             self.verified = true;
+            crate::window_brand::capture_frame(&self.window, "verified-precipitation-frame.png")
+                .expect("捕获详情标题栏");
             println!("降水详情 GPU 验证通过：{case}，摘要、趋势、时间、来源与有效范围，独立窗口");
             if case == "missing" || case == "expired" {
                 assert!(details.series(chrono::Utc::now().timestamp()).is_none());
             }
         }
-        if self.verify && !self.detail && !self.verified && self.frames >= 6 && self.frames % 4 == 2
+        if self.verify
+            && !self.manager
+            && !self.detail
+            && !self.verified
+            && self.frames >= 6
+            && self.frames % 4 == 2
         {
             let states = std::env::args().any(|arg| arg == "--verify-settings-states");
             let name = [
@@ -352,6 +580,11 @@ impl SettingsWindow {
                 queue,
                 &format!("verified-settings-{name}{suffix}.png"),
             );
+            crate::window_brand::capture_frame(
+                &self.window,
+                &format!("verified-settings-frame-{name}{suffix}.png"),
+            )
+            .expect("捕获设置标题栏");
             self.verification_page += 1;
             if self.verification_page == if states { 7 } else { 4 } {
                 self.verified = true;

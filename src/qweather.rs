@@ -5,7 +5,7 @@ use crate::{
 use chrono::{DateTime, Datelike, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fmt, time::Duration};
+use std::{fmt, sync::OnceLock, time::Duration};
 
 pub(crate) fn cooldown_remaining(last: Option<std::time::Instant>, now: std::time::Instant) -> Option<u64> {
     last.map(|last| now.saturating_duration_since(last).as_secs()).filter(|elapsed| *elapsed < 300).map(|elapsed| 300 - elapsed)
@@ -50,13 +50,12 @@ impl fmt::Debug for QWeatherConfig {
 
 impl QWeatherConfig {
     pub fn host(&self) -> Result<String, String> {
-        let host = self
-            .api_host
-            .trim()
+        let lowered = self.api_host.trim().to_ascii_lowercase();
+        let host = lowered
             .strip_prefix("https://")
-            .unwrap_or(self.api_host.trim())
+            .unwrap_or(&lowered)
             .trim_end_matches('/')
-            .to_ascii_lowercase();
+            .to_string();
         if !host.ends_with(".qweatherapi.com")
             || host.len() > 253
             || !host.split('.').all(|label| {
@@ -110,51 +109,62 @@ fn request(agent: &ureq::Agent, config: &QWeatherConfig, path: &str) -> Result<V
         .header("X-QW-Api-Key", config.api_key.trim())
         .call()
         .map_err(|_| "和风天气网络请求失败，请检查网络后刷新".to_string())?;
+    let status = response.status().as_u16();
+    if status == 204 {
+        return Err(service_error("204"));
+    }
     if !response.status().is_success() {
-        return Err(service_error(&response.status().as_u16().to_string()));
+        return Err(service_error(&status.to_string()));
     }
     let value: Value = response
         .body_mut()
         .read_json()
         .map_err(|_| "和风天气响应不是有效的 JSON".to_string())?;
-    if let Some(code) = value["code"].as_str() {
-        if code != "200" {
-            return Err(service_error(code));
-        }
+    if let Some(code) = value["code"].as_str()
+        && code != "200"
+    {
+        return Err(service_error(code));
     }
     Ok(value)
+}
+
+fn qweather_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .new_agent()
+    })
 }
 
 pub(crate) fn fetch(location: &Location, config: &QWeatherConfig) -> Result<Snapshot, String> {
     location.validate()?;
     config.validate()?;
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .https_only(true)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+    let agent = qweather_agent();
     // v1 坐标顺序是纬度/经度；按官方文档保留两位小数。
     let coordinates = format!("{:.2}/{:.2}", location.latitude, location.longitude);
     let now = request(
-        &agent,
+        agent,
         config,
         &format!("/weather/v1/current/{coordinates}?localTime=true&lang=zh"),
     )?;
     let hourly = request(
-        &agent,
+        agent,
         config,
         &format!("/weather/v1/hourly/{coordinates}?hours=24&localTime=true&lang=zh"),
     )?;
     let daily = request(
-        &agent,
+        agent,
         config,
         &format!("/weather/v1/daily/{coordinates}?days=7&localTime=true&lang=zh"),
     )?;
     let minutes = if config.minutely {
         Some(request(
-            &agent,
+            agent,
             config,
             &format!(
                 "/v7/minutely/5m?location={:.2}%2C{:.2}&lang=zh",
@@ -238,6 +248,7 @@ fn minutely(value: &Value, weather: Weather) -> Result<MinuteForecast, String> {
     Ok(MinuteForecast {
         epoch: samples[0].0,
         step_seconds: 300,
+        per_step_mm: true,
         weather,
         values: samples.iter().map(|s| s.1).collect(),
         future: samples.iter().map(|s| (s.0, s.2)).collect(),
@@ -289,12 +300,19 @@ fn parse_snapshot_at(
     }
     let hourly = hourly.try_into().map_err(|_| "和风逐小时预报不足五列")?;
     let mut day_rows = Vec::new();
+    let base_day = if (clock.timestamp() - update.timestamp()).abs() <= 600
+        && clock.date_naive() != update.date_naive()
+    {
+        update.date_naive()
+    } else {
+        clock.date_naive()
+    };
     for row in daily["days"].as_array().ok_or("和风天气缺少每日预报")? {
         let day = time(&row["forecastStartTime"])
             .ok_or("和风每日预报时间无效")?
             .with_timezone(clock.offset())
             .date_naive();
-        if day < clock.date_naive() {
+        if day < base_day {
             continue;
         }
         day_rows.push((day, row));
@@ -303,18 +321,19 @@ fn parse_snapshot_at(
     day_rows.dedup_by_key(|r| r.0);
     let mut days = Vec::new();
     for (day, row) in day_rows.into_iter().take(5) {
-        let expected = clock.date_naive() + chrono::Duration::days(days.len() as i64);
+        let expected = base_day + chrono::Duration::days(days.len() as i64);
         if day != expected {
             return Err("和风每日预报缺少今天或日期不连续".into());
         }
-        let label = if day == clock.date_naive() {
+        let label = if day == base_day {
             "今天".into()
         } else {
             ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
                 [day.weekday().num_days_from_monday() as usize]
                 .into()
         };
-        let (kind, text) = condition(&row["daytime"]["condition"])?;
+        let (kind, text) = condition(&row["daytime"]["condition"])
+            .or_else(|_| condition(&row["nighttime"]["condition"]))?;
         let lo = temperature(&row["temperatureMin"])?;
         let hi = temperature(&row["temperatureMax"])?;
         if hi < lo {
@@ -360,10 +379,19 @@ fn parse_snapshot_at(
         ] {
             if let Some(items) = field.as_array() {
                 for item in items {
-                    let text = item
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| item.to_string());
+                    let text = if let Some(s) = item.as_str() {
+                        s.to_owned()
+                    } else if let Some(name) = item["name"].as_str() {
+                        if let Some(url) = item["url"].as_str().filter(|u| !u.is_empty()) {
+                            format!("{name} ({url})")
+                        } else {
+                            name.to_owned()
+                        }
+                    } else if let Some(url) = item["url"].as_str() {
+                        url.to_owned()
+                    } else {
+                        String::new()
+                    };
                     if !text.is_empty() && !attributions.contains(&text) {
                         attributions.push(text);
                     }
@@ -373,6 +401,7 @@ fn parse_snapshot_at(
     }
     let mut snapshot = Snapshot {
         updated_at: update.timestamp(),
+        fetched_at: clock.timestamp(),
         weather,
         location: location.clone(),
         description,
